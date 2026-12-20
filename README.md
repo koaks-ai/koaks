@@ -1,8 +1,8 @@
-# Koaks 2.0
+# <img src="docs/assets/koaks-logo.svg" alt="Koaks 2.0" width="288">
 
 [中文](README-zh.md) · [Design document](docs/koaks-2.0-design.md) · [Apache 2.0](LICENSE)
 
-Koaks is a Kotlin/JVM framework for server-side agents. An agent definition is reusable. Each request gets its own execution context and event stream.
+Koaks 2.0 is a Kotlin/JVM framework for server-side agents. An agent definition is reusable. Each request gets its own execution context and event stream.
 
 The loop supports multiple model turns, typed local tools, approvals, context and budget policies, and in-memory sessions. Provider adapters, subagents, and persistent storage are planned.
 

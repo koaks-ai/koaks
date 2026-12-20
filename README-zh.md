@@ -1,8 +1,8 @@
-# Koaks 2.0
+# <img src="docs/assets/koaks-logo.svg" alt="Koaks 2.0" width="288">
 
 [English](README.md) · [设计文档](docs/koaks-2.0-design.md) · [Apache 2.0](LICENSE)
 
-Koaks 是面向服务端的 Kotlin/JVM Agent 框架。多个请求可以复用同一个 Agent，每次调用都有独立的执行上下文和事件流。
+Koaks 2.0 是面向服务端的 Kotlin/JVM Agent 框架。多个请求可以复用同一个 Agent，每次调用都有独立的执行上下文和事件流。
 
 当前支持多轮模型调用、带类型的本地工具、审批、上下文与预算策略，以及内存会话。服务商适配器、子 Agent 和持久化存储仍在设计阶段。
 

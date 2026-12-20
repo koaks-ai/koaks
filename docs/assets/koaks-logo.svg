@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="576" height="152" viewBox="0 -7 576 152" role="img">
+  <title>Koaks</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .koaks-cap { fill: #D6FF68 }
+      .koaks-nut { fill: #68DFB6 }
+      .koaks-name { fill: #F6FCF2 }
+    }
+  </style>
+  <g transform="translate(1 2) scale(1.4)">
+    <path class="koaks-cap" fill="#0EB579" d="
+      M8 38 C8 21 18 13 32 13 H36 L61 38 Z
+      M49.5 13 Q55 -3 84 -3 Q81 11 65 14 Q92 14 92 38 H74.5 Z"/>
+    <path class="koaks-nut" fill="#0A443B" d="
+      M32.5 45 V86.25 C14.25 73.5 11 61.5 11 45 Z
+      M42 45 H61 L42 64 Z
+      M74.5 45 H89 C89 58.75 86.75 69.5 75.5 80 L57.5 62 Z
+      M42 77.5 L50.75 68.75 L68 86 C63.75 89 59 92 53 95
+      Q50 96.5 47 95 C45.25 94 43.5 93.25 42 92.25 Z"/>
+  </g>
+  <g class="koaks-name" fill="#102F2C" fill-rule="evenodd" transform="translate(165 26)">
+    <path d="M0 0 H20 V43 L63 0 H90 L46 44 L90 100 H65 L32 58 L20 70 V100 H0 Z"/>
+    <path transform="translate(85)" d="
+      M39 23 C61.5 23 78 39.5 78 62.5 S61.5 102 39 102 S0 85.5 0 62.5 S16.5 23 39 23 Z
+      M39 41 C27.5 41 19.5 49.5 19.5 62.5 S27.5 84 39 84 S58.5 75.5 58.5 62.5 S50.5 41 39 41 Z"/>
+    <path transform="translate(171)" d="
+      M35 23 Q51 23 59 35 V25 H78 V100 H59 V90 Q51 102 35 102
+      C14 102 0 85 0 62.5 S14 23 35 23 Z
+      M39 41 C27.5 41 19.5 49.5 19.5 62.5 S27.5 84 39 84 S59 75.5 59 62.5 S50.5 41 39 41 Z"/>
+    <path transform="translate(262)" d="
+      M0 -2 H19.5 V54 L48.5 25 H73 L41 57 L74 100 H50 L28 70 L19.5 78.5 V100 H0 Z"/>
+    <path transform="translate(335)" d="
+      M2 78 L19 74 C21 82 27 86 37 86 C44 86 48 83 48 79 C48 66 5 76 5 47
+      C5 33 17 23 35 23 C50 23 62 30 66 43 L49 48 C47 42 42 39 34 39
+      C28 39 24 41.5 24 45.5 C24 58 67 48.5 67 77 C67 92 55 102 36 102 C17 102 5 93 2 78 Z"/>
+  </g>
+</svg>

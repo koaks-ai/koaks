@@ -12,7 +12,9 @@ signing-key.asc
 local.properties
 
 # IDEs and operating systems
-.idea/
+**/.idea/*
+!/.idea/icon.png
+!/.idea/icon_dark.png
 *.iws
 *.iml
 *.ipr
