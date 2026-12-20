@@ -6,6 +6,8 @@
 
 **文档状态**　2.0 的目标设计。文中的 Kotlin 片段描述拟议接口，省略导入和业务依赖。2.0 全面重构，不保留旧 API 兼容层。示例参数、默认上限与首版交付顺序是实现建议。
 
+**当前实现**　单个执行支持多轮模型调用、本地工具、审批、动态指令、轮数和 Token 限制。五组 Hook 已接入。运行示例见 [README](../README-zh.md)。服务商协议适配、文件型 Skill、子 Agent 执行树和外部持久化属于后续工作。
+
 [使用方式](#使用方式) · [架构](#架构) · [状态与隔离](#状态与隔离) · [执行循环](#执行循环) · [模型协议](#模型协议) · [事件与结果](#事件与结果) · [插件与 Hook](#插件与-hook) · [子 Agent](#子-agent) · [存储与恢复](#存储与恢复) · [实现与验收](#实现与验收)
 
 ## 使用方式
@@ -61,7 +63,6 @@ val editor = agent<UserContext>(runtime = runtime) {
         handler = approvals::confirm
     }
 
-    memory { lastExecutions(10) }
     limits {
         maxTurns = 4
         maxTotalTokens = 32_000
@@ -152,6 +153,7 @@ interface ExecutionContext {
     val turn: Int?
     val completedTurns: Int
     val usage: Usage?
+    val usageComplete: Boolean
 }
 ```
 
@@ -169,7 +171,7 @@ interface ExecutionContext {
 
 ### 对话、模型请求和历史
 
-假设存储中已有 100 条消息，Runtime 本次加载最近 39 条。加入用户输入后，`execution.messages` 有 40 条。记忆插件按 `executionId` 选取最近几次请求的 14 条历史消息，加上本次输入，共向模型发送 15 条。工具执行时，`execution.request?.messages` 有 15 条，`execution.messages` 仍有 40 条。若另有检索片段，只加入本轮请求。需要更早的历史时，由宿主或记忆插件通过明确注入的存储接口按需读取。
+复用会话时，Runtime 加载该会话已提交的全部历史。Loop 将本次输入接在历史之后，默认把全部消息加入模型请求。自定义插件可在 `onTurn.before` 中调用 `turn.dropHistory(count)`，从本轮请求中跳过开头的若干条历史消息。保留部分必须从用户消息开始，不能拆开工具调用和结果。通过 `turn.addContext` 添加的检索片段也只对本轮请求生效。这些操作都不会改写 `execution.messages` 或会话存储。
 
 每次进入回调时，`execution` 提供当前阶段的只读快照。Loop 可以复用不可变消息和列表结构。后续提交不得改变已交给回调的快照，读取属性也不会触发 I/O。协议私有续接数据由适配器管理。`external` 保留调用者提供的对象引用，宿主负责确保共享对象可安全并发使用。
 
@@ -183,7 +185,7 @@ interface ExecutionContext {
 | `onTurn.after` | 仍能查看本轮已发出的请求。提交成功后 `messages` 包含本轮结果，失败时保持原样。若本轮未发送请求，`execution.request` 为空 |
 | `onExecution.after` | 可以读取本次运行最终的对话、累计用量和完成轮数。`turn` 和 `request` 已清空 |
 
-**读操作通过上下文，写操作通过当前 Hook。** 插件不能直接修改消息列表、切换已锁定的工具或调用 Runtime 提交。Skill、Memory 等可选功能自行管理插件状态，按需提供类型化的只读扩展。核心接口不为每个插件增加字段，也不公开通用的可写属性表。
+**读操作通过上下文，写操作通过当前 Hook。** 插件不能直接修改消息列表、切换已锁定的工具或调用 Runtime 提交。各插件自行管理状态，按需提供类型化的只读扩展。核心接口不为每个插件增加字段，也不公开通用的可写属性表。
 
 ### DSL 约定
 
@@ -196,12 +198,11 @@ interface ExecutionContext {
 | `tools { ... }` | 支持无参工具、`tool<Input>`、独立工具对象和工具源。输入以 Kotlin 序列化描述生成 Schema，执行前解码和校验。首版返回文本 |
 | `subAgents { ... }` | 注册可委托的 Agent 和职责描述。内置插件将它们绑定为一个 `subagent` 工具，沿用工具的校验、权限和审批流程 |
 | `skills { ... }` | 用 `source("./skills")` 指定来源，用 `only("review")` 选取 Skill。启用全部时显式写 `all()`。Skill 贡献指令、资源和工具，沿用统一的权限路径 |
-| `memory { lastExecutions(10) }` | 只裁剪发给模型的历史，按 `executionId` 保留最近 10 次请求的全部已提交消息。当前执行的输入和已提交消息始终保留，不计入这 10 次 |
 | `limits { ... }` | `maxTurns` 只限制本次执行的轮数，`maxTotalTokens` 覆盖本次执行及其后代的累计用量。单次模型输出上限在模型配置中指定 |
 | `permissions { ... }` | 集中配置 `deny`、`requireApproval` 和统一的审批处理器。拒绝优先，工具声明无需知道审批流程 |
 | `hooks { ... }` | 可选的高级入口。按 Agent、Execution、Turn、模型调用和工具调用注册回调，使用与内置插件相同的执行顺序 |
 
-可重复的 `tools` 和 `skills` 块按声明顺序合并。同名工具、重复的单值配置、冲突的选择规则都给出带声明路径的错误。动态发现的冲突在首次发现时报告，并阻止发送有歧义的模型请求。调换 `memory`、`limits`、`tools` 三个块的先后顺序不改变策略顺序。
+可重复的 `tools` 和 `skills` 块按声明顺序合并。同名工具、重复的单值配置、冲突的选择规则都给出带声明路径的错误。动态发现的冲突在首次发现时报告，并阻止发送有歧义的模型请求。调换 `permissions`、`limits`、`tools` 三个块的先后顺序不改变策略顺序。
 
 ## 架构
 
@@ -232,17 +233,19 @@ flowchart TD
 
 ### Framework 与 Runtime 如何协作
 
-**Framework 决定一次执行如何推进，Runtime 负责会话调度、存储和结果交付。** 例如，Runtime 按会话归属读取已提交的历史，记忆插件在 Loop 中选择哪些消息发给模型。更换存储实现不影响历史选择规则。
+**Framework 决定一次执行如何推进，Runtime 负责会话调度、存储和结果交付。** Runtime 按会话归属读取已提交的历史，Loop 将历史与本次输入合并。更换存储实现不影响请求组装流程。
 
 调用方收集 `stream()` 时，`AgentRuntime` 检查会话占用，通过后调用 `AgentLoop.execute()`，同时传入三个回调。
 
 | 回调 | Framework 决定何时调用 | Runtime 提供的行为 |
 | --- | --- | --- |
 | `history` | `onExecution.before` 放行后读取一次，把历史放在本次输入之前 | 按 `SessionKey` 加载已提交的消息并记住版本。无会话时返回空历史 |
-| `commit` | 本轮响应和工具结果齐备后请求提交。根据返回状态更新工作副本和 `completedTurns`，再执行 `onTurn.after` | 组装 `CommittedTurn`，按预期版本原子追加，返回提交状态。无会话时返回 `NotRequired` |
+| `commit` | 将轮次编号和 `TurnOutput` 一起提交。成功后更新工作副本和 `completedTurns`，再执行 `onTurn.after` | 组装 `CommittedTurn`，按预期版本原子追加，返回提交状态。无会话时返回 `NotRequired` |
 | `emit` | 按执行顺序发送本轮允许公开的事件载荷和轮次编号 | 补上本次执行的 `source` 和递增的 `seq`，按观察范围交付。Runtime 另行发出 `Execution.Start` 和 `Execution.End` |
 
 单独测试 Framework 时，可以在测试中实现这三个回调，无需创建 `AgentRuntime`。首版保留函数参数。未来若需要将它们合并为 `ExecutionHost`，由 Framework 定义接口、Runtime 提供实现，普通 DSL 调用者无需接触它。
+
+`TurnOutput` 将完整的 `AssistantMessage` 和按调用顺序排列的本地 `ToolResultBlock` 封装为一次提交。Loop 组装下一轮请求、Runtime 恢复会话时都使用 `TurnOutput.messages` 的顺序。服务商执行的工具结果留在原助理消息内。
 
 ### JVM 构建与资源管理
 
@@ -265,6 +268,10 @@ flowchart TD
 | Turn | 当前请求、冻结的工具绑定、模型分片、待执行调用和结果 | 一次模型调用及其要求的全部本地工具处理结束后释放 |
 | 根会话 | 已提交的交互、协议续接数据、显式声明的插件持久状态、版本号 | 由应用指定 `sessionId`，可跨请求复用。跨进程恢复需要持久化存储 |
 | 临时子会话 | 子 Agent 自己的已提交轮次、协议续接数据、会话级插件状态和版本号 | 首次委托时创建，同一根执行内可连续追问，根执行退出时释放 |
+
+每次调用 `AgentLoop.execute` 都会新建内部的 `ExecutionState`。它持有当前的 `ExecutionContext` 只读快照、当前轮次 `currentTurn` 和执行结果 `result`。Loop 按注册顺序将本次执行的回调放入 `state.hooks`。这个 `ExecutionHooks` 实例只管理 Execution、Turn、Model 和 Tool 四个阶段的回调。
+
+工具定义 `ToolDefinition` 可以跨请求复用。每轮调用 `turn.bindTool(definition)` 时，框架将定义与该 Hook 的 `context.external` 关联，生成仅本轮可用的 `BoundTool`。模型只接收工具的 Schema。
 
 ### 会话寻址
 
@@ -289,7 +296,7 @@ data class SessionKey(
 
 **Execution 表示一个 Agent 对一次输入的完整执行，Turn 表示 Loop 的一轮迭代。** 一次外部调用启动一个根执行，每次获准并启动的委托产生一个独立的子执行。每次执行包含零个或多个 Turn。每个实际开始的 Turn 包含一次逻辑模型调用，以及模型要求的零到多次本地工具调用。
 
-例如模型先请求两个工具，收到结果后再生成回答。这次 Execution 包含两个 Turn。两个工具共享第一轮的上下文和绑定表。第二轮提交后，`completedTurns` 为 2。下次请求使用 `lastExecutions(10)` 时，这两轮合计只算一次历史请求。
+例如模型先请求两个工具，收到结果后再生成回答。这次 Execution 包含两个 Turn。两个工具共享第一轮的上下文和绑定表。第二轮提交后，`completedTurns` 为 2。下次复用该会话时，历史中包含两轮的结果，本次用户输入只出现一次。
 
 Runtime 创建 `ExecutionRef` 并传给 Loop。指定会话时，Runtime 在进入 Loop 前尝试占用会话。Loop 创建本次调用的 `ExecutionContext`，按下列顺序执行 Hook。下面展示成功进入 Loop 的路径。
 
@@ -301,7 +308,7 @@ Runtime 创建 `ExecutionRef` 并传给 Loop。指定会话时，Runtime 在进�
   Loop 执行 onExecution.before → 调用 history() → 合并历史和输入，解析一次动态指令
   循环
     进入候选轮次             清空上一轮的请求引用，从当前 messages 重新组装
-    onTurn.before           检查轮数上限，选择历史，组装上下文、Skill 和工具
+    onTurn.before           检查轮数上限，组装上下文、Skill 和工具
     冻结工具绑定，生成候选模型请求
     onModel.before          检查请求预算，放行后冻结请求并发出 Turn.Start
       消费模型流，转发可见增量，验证唯一终态并记录用量
@@ -326,7 +333,7 @@ Runtime 创建 `ExecutionRef` 并传给 Loop。指定会话时，Runtime 在进�
 - **模型完成**只代表一次生成已结束。`onModel.after` 每次逻辑调用执行一次，与流中有多少 Delta 无关。将来若引入传输重试，仍属于同一个逻辑调用，不会重新组装请求或多计一轮。
 - **工具处理**按模型输出顺序串行执行。先确认整批调用 ID 完整且唯一。未知工具或参数错误生成可配对的错误结果，跳过该次工具 Hook。服务商已经执行的工具不会再由本地派发。
 - **本轮完成**要求响应、所有本地工具结果和插件状态一起提交。无会话时只更新本次运行的工作副本。提交成功后递增 `completedTurns`，再执行 `onTurn.after`。审批等待和工具调用都不额外增加轮数。
-- **异常退出**时只结束已进入的阶段。模型截断、协议错误、写操作结果未知或提交失败都会结束本轮和 Execution。仍可接收事件时，已开始的 Turn 有且仅有一个 `Turn.End`。保留先前各轮已提交的消息，当前操作的实际副作用单独报告。`onTurn.after` 的 `commitStatus` 区分无需持久化、未提交、提交成功、提交失败和结果未知。
+- **异常退出**时只结束已进入的阶段。模型截断、协议错误、写操作结果未知或提交失败都会结束本轮和 Execution。仍可接收事件时，已开始的 Turn 有且仅有一个 `Turn.End`。保留先前各轮已提交的消息，当前操作的实际副作用单独报告。`onTurn.after` 的 `commitStatus` 区分无需持久化、未提交、提交成功、版本冲突、提交失败和结果未知。
 
 ### 示例时序
 
@@ -501,7 +508,7 @@ ModelRequest → 协议编码 → 传输 → 协议解码
 
 `Message` 按角色组织有序内容块。一次助理输出允许文本、推理、拒答、工具调用及服务商工具结果交错。按首次出现的位置固定块顺序，后续分片按 ID 更新原位置。服务商只给出完整内容时，适配器可以直接生成 Start 和带全文的 End，不必伪造逐字增量。相同的最终文本不得重复追加。
 
-`ToolCallBlock` 包含 `callId`、名称、完整输入和执行方（本地或提供方）。`ToolResultBlock` 通过同一 `callId` 配对。执行方来自可信的协议映射。模型提供的参数不能覆盖该字段。`ToolInputEnd` 只结束分片，解码器另行给出 `ToolCall` 或 `ToolInputError`。后者要在最终消息中保留可配对的错误项。
+`ToolCallBlock` 包含 `callId`、名称、完整输入和执行方（本地或提供方）。`ToolResultBlock` 通过同一 `callId` 配对。执行方来自可信的协议映射。模型提供的参数不能覆盖该字段。`ToolInputEnd` 只结束分片，解码器另行给出 `ToolCall` 或 `ToolInputError`。解码器把调用按顺序放入最终助理消息，输入为 JSON 字符串，无法解析时保留调用 ID 并将输入设为 `null`。Loop 只从最终消息派发工具。
 
 `AssistantMessage` 连同必要的协议续接数据一起保留，下一轮可直接作为历史消息。签名、加密内容和原生引用归属于对应的协议和消息，不能进入公开事件或普通日志。改写历史或切换协议后，丢弃已失效的可选引用。若缺失协议要求的必要数据，明确报告不支持。
 
@@ -654,6 +661,8 @@ editor.stream("保存周报", external = user, sessionId = "weekly").collect { e
 | `Incomplete` | 生成被截断、被过滤或结束原因无法识别 | 部分内容只供展示，不作为完整回复提交 |
 | `Failed` | 模型、协议、插件、会话冲突、存储或未知工具结果等错误 | 检查错误类别、已执行和结果未知的调用 ID，决定是否需要核对业务状态 |
 
+工具通过 `fail(message)` 报告确定的业务错误，Loop 会将错误结果配对后交给下一轮模型。工具抛出未处理异常时，执行以 `tool_outcome_unknown` 结束。`ExecutionResult.Failed.executedCallIds` 记录未提交轮次中已经启动的调用，`unknownCallId` 标记结果未知的调用。提交时丢失确认返回 `commit_unknown`，两类异常都不会触发自动重试。
+
 每个结果都包含 `executionId`、已完成轮数 `completedTurns`、累计用量及其完整性。轮数只统计自身，累计用量包含后代，详见[委托边界](#委托边界)。审批拒绝可以成为一个工具结果，模型随后正常解释原因时，整次执行仍可以完成。
 
 正常收集到末尾时，`SELF` 只收到根执行的一个 `Execution.End`。`TREE` 中每个正常走到终态的执行各有一个 `Execution.End`，仅根执行的终态结束整条流。`run` 只返回根执行的结果。默认按顺序收集事件，慢消费者会产生背压。消费者抛出的异常和外部取消直接传播，清理后不再发送事件，已取消的订阅者不保证收到终态。若消费者在工具执行后、本轮提交前退出，已发生的外部写入仍要通过业务系统核对。断开客户端连接是否取消 Execution 由宿主决定。首版不提供断线回放或后台托管执行。
@@ -662,13 +671,13 @@ editor.stream("保存周报", external = user, sessionId = "weekly").collect { e
 
 ### 五个生命周期
 
-`hooks { }` 是可选的高级入口。普通调用者继续使用 `tools`、`permissions`、`memory` 和 `limits`。这些配置与自定义插件共用同一组 Hook，Loop 负责固定调用次序，Runtime 负责会话与提交。
+`hooks { }` 是可选的高级入口。普通调用者继续使用 `tools`、`permissions` 和 `limits`。这些配置与自定义插件共用同一组 Hook，Loop 负责固定调用次序，Runtime 负责会话与提交。
 
 | DSL | 调用次数 | 进入时 | 离开时 |
 | --- | --- | --- | --- |
 | `onAgent` | 每个实例一次 | `created` 在配置校验、冻结后触发 | `closed` 在实例关闭后触发 |
 | `onExecution` | 每次进入 Loop 一组，父子执行各自触发 | `before` 可检查本次身份、输入和运行条件 | `after` 看到整次执行的结果及累计用量 |
-| `onTurn` | 每轮准备时一组 | `before` 检查轮数上限，选择历史，组装上下文和工具 | `after` 看到本轮模型结果、全部工具结果、提交状态，或得知本轮已跳过 |
+| `onTurn` | 每轮准备时一组 | `before` 检查轮数上限，组装上下文和工具 | `after` 看到本轮模型结果、全部工具结果、提交状态，或得知本轮已跳过 |
 | `onModel` | 每次逻辑模型调用 | `before` 检查已组装的请求，收紧输出上限或停止 | `after` 在模型流结束后读取完整响应或失败原因，以及可用的用量数据 |
 | `onTool` | 每个已校验的本地调用 | `before` 根据用户和确定的参数拒绝调用或要求确认 | `after` 看到成功、拒绝、失败等结果和实际执行情况 |
 
@@ -814,9 +823,9 @@ fun <C : Any> AgentScope<C>.knowledgeBase(
 
 ### 内置能力与顺序
 
-- 构建时收集静态指令和工具定义。每次执行解析一次动态指令。每轮先检查轮数上限、裁剪历史，再按声明顺序运行内容扩展，最后校验和冻结工具表。历史裁剪要保留工具调用与结果的配对和协议必需条目。
-- 启用工具时，建议 `maxTurns` 默认为 20，可由 DSL 覆盖。最后一轮仍执行已获授权的工具并提交结果。若还需请求模型，下一次 `onTurn.before` 以 `turn_limit` 停止运行。
-- Token 预算在 `onModel.before` 按最终请求估算并收紧输出上限，Loop 根据模型终态记账。用量缺失或估算不精确时只能提供软限制。严格模式无法确认预算时停止。运行时限由 Runtime 对整次执行施加。
+- 构建时收集静态指令和工具定义。每次执行解析一次动态指令。每轮先检查轮数上限，再按声明顺序运行内容扩展，最后校验和冻结工具表。
+- `agent` 模块通过内置插件将 `maxTurns` 默认设为 20，可由 DSL 覆盖。最后一轮仍执行已获授权的工具并提交结果。若还需请求模型，下一次 `onTurn.before` 以 `turn_limit` 停止运行。直接使用 Framework 时由宿主注册限制插件。
+- Token 预算插件在 `onModel.before` 从 `maxTotalTokens` 扣除已知累计用量和可选的 `estimateInputTokens(request)` 估算值，收紧模型输出上限。余额用尽时以 `token_limit` 停止。缺少估算或用量时默认只提供软限制，`strict = true` 时以 `usage_unknown` 停止。只要有一轮用量未知，`usageComplete` 就保持为 `false`。运行时限由 Runtime 对整次执行施加。
 - 首版不自动重放已产生可见输出的模型请求，也不自动重试写工具。业务错误可作为工具结果交给模型处理，后续各轮继续受预算约束。
 
 ### 行业实践与 Koaks 的取舍
@@ -1009,7 +1018,7 @@ interface SessionStore {
 | --- | --- |
 | 不同 `SessionKey` | 可并发执行。应用可在 Runtime 外限制总并发 |
 | 同一 Runtime 中同一会话正在执行 | 新请求收到 `Execution.Start` 和携带 `Failed` 的 `Execution.End`，原因为 `session_busy`。不进入 Loop、不排队。只有占用成功的执行负责在退出时释放会话 |
-| 不同进程基于同一版本提交 | 存储原子比较版本。一个成功，另一个得到 `Failed(SessionConflict)`。禁止直接重跑整次执行 |
+| 不同进程基于同一版本提交 | 存储原子比较版本。一个成功，另一个得到 `CommitStatus.Conflict`，执行以 `session_conflict` 失败。禁止直接重跑整次执行 |
 | 已知工具写入成功，历史提交失败 | 返回已执行的调用 ID 和提交错误。应用可向业务系统核对结果 |
 | 工具写入或数据库提交时失去连接 | 标记结果未知。根据业务操作标识或 `(SessionKey, executionId, turn)` 核对后再决定是否补偿 |
 
@@ -1064,12 +1073,12 @@ MySQL 实现可以用会话版本行和轮次表，在短事务内比较版本�
 | 多条规则要求确认，另一条拒绝 | 拒绝优先，交互和执行均为零。移除拒绝规则后只确认一次 |
 | 需要确认但处理器缺失或超时 | 工具执行零次，收到拒绝结果。所有已进入的工具回调以 `Denied` 退出 |
 | 同一个 Agent 并发服务两个同名会话的租户 | 历史、工具权限、动态指令、轮数和用量互不串用 |
-| 记忆插件裁剪对话并加入临时检索片段 | 裁剪和补充只改变模型请求。工具能读到本轮冻结的请求，历史和之前的消息快照保持不变 |
+| 自定义 Hook 加入临时检索片段 | 补充内容只改变模型请求。工具能读到本轮冻结的请求，历史和之前的消息快照保持不变 |
 | 上一轮成功，下一轮在检查阶段停止 | 新一轮的 `execution.request` 为空，不能读到上一轮的请求。没有新的 `Turn.Start` 或 `Turn.End`，`completedTurns` 保持不变 |
 | 两种业务上下文复用同一个检索插件 | 各自的选择函数提供分区 ID，插件的 `context.external` 类型始终为 `String`，`context.execution.ref.executionId` 与本次调用一致 |
 | 两次执行复用会话 | 动态指令每次求值一次，轮数重置，已提交历史可见 |
 | 同一会话先收集一次 `stream()` 再调用一次 `run()` | 两次执行的 `executionId` 不同。每次执行的 Hook 上下文、事件、最终结果与所有已提交轮次使用同一个 `executionId` |
-| `lastExecutions(1)`，上次请求包含两轮 | 本次请求保留上次输入、第一轮的工具调用和结果、第二轮的最终回答。当前执行从第 1 轮开始 |
+| 同一会话连续请求三次，第二次包含两轮 | 第三次请求默认包含前两次的完整对话，包括第二次的工具调用、配对结果和最终回答。当前执行从第 1 轮开始 |
 | 同一用户不传根会话 ID 连续调用 | 不加载上次请求的消息，不写入应用的会话存储。本次根执行内仍可复用临时子会话 |
 | DSL 声明顺序变化、重复配置 | 独立块调换顺序行为不变，冲突的单值配置在构建时失败 |
 | 两个工具调用的分片交错 | 分片不串联，调用与结果配对，按响应顺序执行 |

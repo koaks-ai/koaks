@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version (for example 0.0.1-SNAPSHOT or 0.1.0)
+        description: Version (for example 2.0.0-SNAPSHOT or 2.0.0)
         required: true
         type: string
 
@@ -15,49 +15,29 @@ concurrency:
   group: maven-central-${{ inputs.version }}
   cancel-in-progress: false
 
-env:
-  ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-  ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-  ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
-  ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
-
 jobs:
-  validate-version:
+  publish:
     runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
     steps:
       - name: Validate version
-        shell: bash
         run: |
-          if [[ -z "${{ inputs.version }}" || "${{ inputs.version }}" =~ [[:space:]] ]]; then
-            echo "Version must not be empty or contain whitespace."
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9][0-9a-zA-Z._+-]*$ ]]; then
+            echo "Invalid version."
             exit 1
           fi
-
-  publish-all:
-    needs: validate-version
-    runs-on: macos-15
-    steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
       - uses: gradle/actions/setup-gradle@v6
-      - name: Upload all publications
-        run: >-
-          ./gradlew publishToMavenCentral
-          -Pversion="${{ inputs.version }}"
-          --no-configuration-cache
-
-      - name: Publication instructions
-        run: |
-          {
-            echo "## Maven Central"
-            if [[ "${{ inputs.version }}" == *-SNAPSHOT ]]; then
-              echo "Snapshot ${{ inputs.version }} was uploaded to the Central snapshot repository."
-              echo "Snapshot publications do not require deployment approval."
-            else
-              echo "One user-managed deployment was uploaded for version ${{ inputs.version }}."
-              echo "Open Central Portal, verify the deployment, then publish it."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+      - run: ./gradlew build -Pversion="$RELEASE_VERSION"
+      - name: Upload JVM publications
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: ./gradlew publishToMavenCentral -Pversion="$RELEASE_VERSION" --no-configuration-cache

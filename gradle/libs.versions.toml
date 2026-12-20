@@ -1,70 +1,19 @@
 [versions]
-# Kotlin & Plugins
 kotlin = "2.1.21"
-serialization = "2.1.21"
+serialization = "1.8.1"
+coroutines = "1.10.2"
+junit = "5.13.4"
 mavenPublish = "0.34.0"
 
-# Libraries
-kotlinLogging = "7.0.3"
-ktor = "3.2.3"
-serializationJson = "1.8.1"
-serializationCore = "1.8.1"
-coroutines = "1.10.2"
-jackson = "3.2.1"
-victools = "5.0.0"
-kaml = "0.85.0"
-okio = "3.15.0"
-kotlinxDatetime = "0.6.2"
-
-logback = "1.5.13"
-dotenv = "6.5.1"
-reflections = "0.10.2"
-junit = "5.13.4"
-
 [plugins]
-kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref = "kotlin" }
-kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "serialization" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 maven-publish = { id = "com.vanniktech.maven.publish", version.ref = "mavenPublish" }
 
 [libraries]
-# commonMain
-kotlin-logging = { module = "io.github.oshai:kotlin-logging", version.ref = "kotlinLogging" }
-ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
-ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serializationJson" }
 coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
-serialization-core = { module = "org.jetbrains.kotlinx:kotlinx-serialization-core", version.ref = "serializationCore" }
-kaml = { module = "com.charleskorn.kaml:kaml", version.ref = "kaml" }
-okio = { module = "com.squareup.okio:okio", version.ref = "okio" }
-okio-fakefilesystem = { module = "com.squareup.okio:okio-fakefilesystem", version.ref = "okio" }
-kotlinx-datetime = { module = "org.jetbrains.kotlinx:kotlinx-datetime", version.ref = "kotlinxDatetime" }
-
-# jvmMain
-logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
-reflections = { module = "org.reflections:reflections", version.ref = "reflections" }
-kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlin" }
-coroutines-reactor = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-reactor", version.ref = "coroutines" }
-jackson-databind = { module = "tools.jackson.core:jackson-databind", version.ref = "jackson" }
-victools-jsonschema-generator = { module = "com.github.victools:jsonschema-generator", version.ref = "victools" }
-victools-jsonschema-jackson = { module = "com.github.victools:jsonschema-module-jackson", version.ref = "victools" }
-
-# jvmMain & androidMain
-ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
-
-# jvmTest
-dotenv = { module = "io.github.cdimascio:dotenv-kotlin", version.ref = "dotenv" }
-junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
-kotlin-test-junit5 = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
-
-# jsMain
-ktor-client-js = { module = "io.ktor:ktor-client-js", version.ref = "ktor" }
-
-# native
-ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
-ktor-client-winhttp = { module = "io.ktor:ktor-client-winhttp", version.ref = "ktor" }
-
-# build-logic — Gradle plugins consumed as artifacts by the convention plugins
-kotlin-gradlePlugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
-kotlin-serializationPlugin = { module = "org.jetbrains.kotlin:kotlin-serialization", version.ref = "serialization" }
-mavenPublish-plugin = { module = "com.vanniktech:gradle-maven-publish-plugin", version.ref = "mavenPublish" }
+serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serialization" }
+kotlin-test = { module = "org.jetbrains.kotlin:kotlin-test-junit5", version.ref = "kotlin" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit" }
+junit-engine = { module = "org.junit.jupiter:junit-jupiter-engine" }
+junit-launcher = { module = "org.junit.platform:junit-platform-launcher" }
