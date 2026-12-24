@@ -1,6 +1,7 @@
 package org.koaks.framework
 
 import org.koaks.ai.FinishReason
+import org.koaks.ai.ImageBlock
 import org.koaks.ai.ModelEvent
 import org.koaks.ai.Usage
 
@@ -47,6 +48,13 @@ object Text {
     data class End(val blockId: String, val text: String) : EventPayload
 }
 
+/** Generated output only. Previews are transient and are replaced by the completed image. */
+object Image {
+    data class Start(val blockId: String) : EventPayload
+    data class Preview(val blockId: String, val index: Int, val image: ImageBlock) : EventPayload
+    data class End(val blockId: String, val image: ImageBlock) : EventPayload
+}
+
 /** Public reasoning follows the same block protocol as [Text] and may be absent. */
 object Reasoning {
     data class Start(val blockId: String) : EventPayload
@@ -74,6 +82,9 @@ internal fun ModelEvent.Content.toPayload(): EventPayload? = when (this) {
     is ModelEvent.TextStart -> Text.Start(blockId)
     is ModelEvent.TextDelta -> Text.Delta(blockId, text)
     is ModelEvent.TextEnd -> Text.End(blockId, text)
+    is ModelEvent.ImageStart -> Image.Start(blockId)
+    is ModelEvent.ImagePreview -> Image.Preview(blockId, index, image)
+    is ModelEvent.ImageEnd -> Image.End(blockId, image)
     is ModelEvent.ReasoningStart -> Reasoning.Start(blockId)
     is ModelEvent.ReasoningDelta -> Reasoning.Delta(blockId, text)
     is ModelEvent.ReasoningEnd -> Reasoning.End(blockId, text)

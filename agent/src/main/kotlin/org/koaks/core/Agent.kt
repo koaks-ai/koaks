@@ -2,6 +2,7 @@ package org.koaks.core
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.last
+import org.koaks.ai.UserMessage
 import org.koaks.framework.AgentEvent
 import org.koaks.framework.AgentLoop
 import org.koaks.framework.Execution
@@ -24,7 +25,11 @@ interface Agent<C : Any> : AutoCloseable {
      * @throws IllegalArgumentException if [sessionId] is blank or supplied without a session scope.
      * @throws IllegalStateException if the agent is closed.
      */
-    suspend fun run(input: String, external: C, sessionId: String? = null): ExecutionResult
+    suspend fun run(input: String, external: C, sessionId: String? = null): ExecutionResult =
+        run(UserMessage(input), external, sessionId)
+
+    suspend fun run(input: UserMessage, external: C, sessionId: String? = null): ExecutionResult =
+        (stream(input, external, sessionId).last().payload as Execution.End).result
 
     /**
      * Returns a cold flow. Each collection starts a separate execution, even for the same [sessionId].
@@ -32,7 +37,10 @@ interface Agent<C : Any> : AutoCloseable {
      * Session validation happens on collection. Cancellation and collector failures propagate
      * to the caller and can prevent delivery of the final event.
      */
-    fun stream(input: String, external: C, sessionId: String? = null): Flow<AgentEvent>
+    fun stream(input: String, external: C, sessionId: String? = null): Flow<AgentEvent> =
+        stream(UserMessage(input), external, sessionId)
+
+    fun stream(input: UserMessage, external: C, sessionId: String? = null): Flow<AgentEvent>
 }
 
 /** Runs an agent that requires no application data. */
@@ -43,15 +51,18 @@ suspend fun Agent<Unit>.run(input: String, sessionId: String? = null): Execution
 fun Agent<Unit>.stream(input: String, sessionId: String? = null): Flow<AgentEvent> =
     stream(input, Unit, sessionId)
 
+suspend fun Agent<Unit>.run(input: UserMessage, sessionId: String? = null): ExecutionResult =
+    run(input, Unit, sessionId)
+
+fun Agent<Unit>.stream(input: UserMessage, sessionId: String? = null): Flow<AgentEvent> =
+    stream(input, Unit, sessionId)
+
 internal class DefaultAgent<C : Any>(
     private val loop: AgentLoop<C>,
     private val runtime: AgentRuntime,
     private val sessionScope: ((C) -> SessionOwner)?,
 ) : Agent<C> {
-    override suspend fun run(input: String, external: C, sessionId: String?): ExecutionResult =
-        (stream(input, external, sessionId).last().payload as Execution.End).result
-
-    override fun stream(input: String, external: C, sessionId: String?): Flow<AgentEvent> =
+    override fun stream(input: UserMessage, external: C, sessionId: String?): Flow<AgentEvent> =
         runtime.stream(loop, input, external, sessionId, sessionScope)
 
     override fun close() = loop.close()

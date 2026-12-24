@@ -16,53 +16,23 @@ interface Model {
     fun stream(request: ModelRequest): Flow<ModelEvent>
 }
 
-/** Ordered conversation messages and optional instructions for a single model call. */
+/** [None] explicitly requests no reasoning on models that support it. */
+enum class ReasoningEffort { None, Minimal, Low, Medium, High, XHigh, Max }
+
+/**
+ * Ordered conversation messages and optional instructions for a single model call.
+ * A null [reasoningEffort] inherits the model default. It is independent of [maxOutputTokens].
+ */
 data class ModelRequest(
     val messages: List<Message>,
     val instructions: String? = null,
     val tools: List<ToolSchema> = emptyList(),
     val maxOutputTokens: Int? = null,
+    val reasoningEffort: ReasoningEffort? = null,
 )
-
-/** One entry in the model-visible conversation history. */
-sealed interface Message
-
-/** Caller input as it appears in the conversation sent to the model. */
-data class UserMessage(val text: String) : Message
-
-/** A complete unit of assistant output, in the order it appeared in the response. */
-sealed interface ContentBlock
-
-/** Visible answer text included in [AssistantMessage.text]. */
-data class TextBlock(val text: String) : ContentBlock
-
-/** Only include reasoning the provider makes available for display, such as a summary. */
-data class ReasoningBlock(val text: String) : ContentBlock
-
-/** A snapshot of the completed output. Use [blocks] to retain the order of text and reasoning. */
-class AssistantMessage(blocks: List<ContentBlock>) : Message {
-    constructor(text: String) : this(listOf(TextBlock(text)))
-
-    val blocks: List<ContentBlock> = java.util.List.copyOf(blocks)
-
-    /** Concatenates visible text blocks in order, excluding reasoning. */
-    val text: String get() = blocks.filterIsInstance<TextBlock>().joinToString("") { it.text }
-}
 
 /** The provider's finish signal mapped to the outcomes understood by the loop. */
 enum class FinishReason { Stop, ToolCalls, Length, Filtered, Error, Unknown }
-
-/** Token totals for one generation. Input includes cached tokens and output includes reasoning tokens. */
-data class Usage(val inputTokens: Long, val outputTokens: Long) {
-    init {
-        require(inputTokens >= 0 && outputTokens >= 0) { "Negative token count" }
-    }
-
-    operator fun plus(other: Usage) = Usage(
-        Math.addExact(inputTokens, other.inputTokens),
-        Math.addExact(outputTokens, other.outputTokens),
-    )
-}
 
 /**
  * Final response for one generation, including any partial output if generation stopped early.

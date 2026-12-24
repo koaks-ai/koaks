@@ -1,0 +1,26 @@
+{
+  "model": "demo",
+  "store": false,
+  "stream": true,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "max_output_tokens": 60,
+  "instructions": "system",
+  "input": [
+    {
+      "role": "user",
+      "content": "save"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "save",
+      "description": "save draft",
+      "parameters": {
+        "type": "object"
+      }
+    }
+  ]
+}

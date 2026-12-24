@@ -1,6 +1,7 @@
 package org.koaks.framework
 
 import org.koaks.ai.FinishReason
+import org.koaks.ai.ImageBlock
 import org.koaks.ai.Usage
 
 /** Outcome of a started turn, reported by [Turn.End]. */
@@ -30,7 +31,14 @@ sealed class ExecutionResult(
     )
 
     /** The final answer, excluding text from intermediate tool turns. */
-    class Completed internal constructor(context: ExecutionContext, val text: String) : ExecutionResult(context)
+    class Completed internal constructor(
+        context: ExecutionContext,
+        val text: String,
+        images: List<ImageBlock>,
+    ) : ExecutionResult(context) {
+        /** Generated images from this execution only. Excludes inputs, history and previews. */
+        val images: List<ImageBlock> = java.util.List.copyOf(images)
+    }
 
     /** A hook deliberately ended execution with the supplied reason. */
     class Stopped internal constructor(context: ExecutionContext, val reason: String) : ExecutionResult(context)
@@ -40,7 +48,10 @@ sealed class ExecutionResult(
         context: ExecutionContext,
         val text: String,
         val reason: FinishReason,
-    ) : ExecutionResult(context)
+        images: List<ImageBlock>,
+    ) : ExecutionResult(context) {
+        val images: List<ImageBlock> = java.util.List.copyOf(images)
+    }
 
     /**
      * [executedCallIds] identifies calls started in the uncommitted turn, in dispatch order.

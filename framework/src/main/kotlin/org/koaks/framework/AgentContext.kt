@@ -4,6 +4,7 @@ import org.koaks.ai.Message
 import org.koaks.ai.ModelRef
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.Usage
+import org.koaks.ai.UserMessage
 
 /** Agent identity available to lifecycle callbacks even when no execution is active. */
 data class AgentInfo(val id: String)
@@ -29,6 +30,8 @@ data class AgentContext<out C : Any>(val execution: ExecutionContext, val extern
  * Read-only view at the time a hook runs. Later stages receive new snapshots.
  *
  * @property ref Identifies the execution and optional session across all stages.
+ * @property input Text from the current input, excluding all attachments.
+ * @property inputMessage The complete current input, including its ordered attachments.
  * @property messages Initially contains only the input. History is prepended after execution checks,
  *   and the assistant's answer appears only after the turn commits.
  * @property request The request sent to the model. Null before model checks pass and outside the turn.
@@ -48,4 +51,5 @@ data class ExecutionContext(
     val completedTurns: Int = 0,
     val usage: Usage? = null,
     val usageComplete: Boolean = true,
+    val inputMessage: UserMessage = UserMessage(input),
 )

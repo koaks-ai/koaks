@@ -1,0 +1,10 @@
+{"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":8,"cache_read_input_tokens":20,"cache_creation_input_tokens":2,"output_tokens":1}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"private-marker"}}
+{"type":"content_block_stop","index":0}
+{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"c1","name":"save","input":{}}}
+{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"tit"}}
+{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"le\":"}}
+{"type":"content_block_stop","index":1}
+{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}
+{"type":"message_stop"}

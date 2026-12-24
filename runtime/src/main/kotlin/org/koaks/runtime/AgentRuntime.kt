@@ -32,6 +32,14 @@ class AgentRuntime(private val store: SessionStore = InMemorySessionStore()) {
         external: C,
         sessionId: String?,
         sessionScope: ((C) -> SessionOwner)?,
+    ): Flow<AgentEvent> = stream(loop, UserMessage(input), external, sessionId, sessionScope)
+
+    fun <C : Any> stream(
+        loop: AgentLoop<C>,
+        input: UserMessage,
+        external: C,
+        sessionId: String?,
+        sessionScope: ((C) -> SessionOwner)?,
     ): Flow<AgentEvent> = flow {
         val key = sessionId?.let {
             val owner = requireNotNull(sessionScope) { "A session requires a sessionScope" }(external)
@@ -62,7 +70,7 @@ class AgentRuntime(private val store: SessionStore = InMemorySessionStore()) {
                         CommitStatus.NotRequired
                     } else {
                         // Store the user's input once so reloading history cannot duplicate it across turns.
-                        val user = if (number == 1) UserMessage(input) else null
+                        val user = if (number == 1) input else null
                         val turn = CommittedTurn(ref.executionId, number, user, output)
                         when (val saved = store.append(key, version, turn)) {
                             is CommitResult.Committed -> {

@@ -10,6 +10,7 @@ build/
 *.env
 signing-key.asc
 local.properties
+/ai-api/src/test/kotlin/org/koaks/ai/providers/ManualProviderTest.kt
 
 # IDEs and operating systems
 **/.idea/*

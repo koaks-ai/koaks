@@ -1,0 +1,7 @@
+{"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":8,"cache_read_input_tokens":20,"cache_creation_input_tokens":2,"output_tokens":1}}}
+{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"草稿"}}
+{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"已保存"}}
+{"type":"content_block_stop","index":0}
+{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":10}}
+{"type":"message_stop"}

@@ -1,0 +1,30 @@
+{
+  "model": "demo",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  },
+  "max_completion_tokens": 60,
+  "messages": [
+    {
+      "role": "system",
+      "content": "system"
+    },
+    {
+      "role": "user",
+      "content": "save"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "save",
+        "description": "save draft",
+        "parameters": {
+          "type": "object"
+        }
+      }
+    }
+  ]
+}

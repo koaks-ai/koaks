@@ -1,6 +1,7 @@
 package org.koaks.core
 
 import org.koaks.ai.Model
+import org.koaks.ai.ReasoningEffort
 import org.koaks.framework.AgentInfo
 import org.koaks.framework.AgentLoop
 import org.koaks.framework.Hooks
@@ -34,6 +35,9 @@ class AgentScope<C : Any> internal constructor() {
 
     /** Stable component of the session key. Required when [sessionScope] is configured. */
     var id: String = ""
+
+    /** Applied to each model call. An onModel.before hook can override it for a single turn. */
+    var reasoningEffort: ReasoningEffort? = null
 
     /** Shorthand for a single static instruction. */
     var instructions: String = ""
@@ -96,6 +100,9 @@ class AgentScope<C : Any> internal constructor() {
         val info = AgentInfo(id.ifBlank { "anonymous" })
         // Keep built-in policy order independent of the order of the DSL blocks.
         val registry = Hooks<C>()
+        reasoningEffort?.let { effort ->
+            registry.onModel { before { it.reasoningEffort = effort } }
+        }
         registry.plugin((limits ?: LimitsScope()).plugin()) { Unit }
         segments?.install(registry)
         registry.plugin(tools.plugin()) { it }

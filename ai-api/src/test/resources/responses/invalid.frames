@@ -1,0 +1,6 @@
+{"type":"response.output_item.done","output_index":0,"item":{"id":"rs1","type":"reasoning","summary":[],"encrypted_content":"private-marker"}}
+{"type":"response.output_item.added","output_index":1,"item":{"id":"fc0","call_id":"c1","name":"save","arguments":"","type":"function_call"}}
+{"type":"response.function_call_arguments.delta","output_index":1,"item_id":"fc0","delta":"{\"title\":"}
+{"type":"response.function_call_arguments.done","output_index":1,"item_id":"fc0","arguments":"{\"title\":"}
+{"type":"response.output_item.done","output_index":1,"item":{"id":"fc0","call_id":"c1","name":"save","arguments":"{\"title\":","type":"function_call","status":"completed"}}
+{"type":"response.completed","response":{"status":"completed","output":[{"id":"rs1","type":"reasoning","summary":[],"encrypted_content":"private-marker"},{"id":"fc0","call_id":"c1","name":"save","arguments":"{\"title\":","type":"function_call","status":"completed"}],"usage":{"input_tokens":30,"output_tokens":10,"input_tokens_details":{"cached_tokens":20},"output_tokens_details":{"reasoning_tokens":4}}}}

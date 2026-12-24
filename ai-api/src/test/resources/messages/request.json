@@ -1,0 +1,21 @@
+{
+  "model": "demo",
+  "stream": true,
+  "max_tokens": 60,
+  "system": "system",
+  "tools": [
+    {
+      "name": "save",
+      "description": "save draft",
+      "input_schema": {
+        "type": "object"
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "save"
+    }
+  ]
+}

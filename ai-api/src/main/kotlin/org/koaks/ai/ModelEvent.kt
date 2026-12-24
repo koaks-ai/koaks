@@ -13,6 +13,10 @@ sealed interface ModelEvent {
     data class TextDelta(val blockId: String, val text: String) : Content
     data class TextEnd(val blockId: String, val text: String) : Content
 
+    data class ImageStart(val blockId: String) : Content
+    data class ImagePreview(val blockId: String, val index: Int, val image: ImageBlock) : Content
+    data class ImageEnd(val blockId: String, val image: ImageBlock) : Content
+
     data class ReasoningStart(val blockId: String) : Content
     data class ReasoningDelta(val blockId: String, val text: String) : Content
     data class ReasoningEnd(val blockId: String, val text: String) : Content
@@ -31,7 +35,7 @@ sealed interface ModelEvent {
  * Collects [Model.stream] once, forwards each content event to [onContent], and returns the
  * response after the stream completes. Exceptions from the stream or callback propagate.
  *
- * @throws IllegalStateException if the stream omits [ModelEvent.End] or emits anything after it.
+ * @throws ModelProtocolException if the stream omits [ModelEvent.End] or emits anything after it.
  */
 suspend fun Model.generate(
     request: ModelRequest,
@@ -40,11 +44,11 @@ suspend fun Model.generate(
     var terminal: ModelResponse? = null
     stream(request).collect { event ->
         // Keep collecting past End so a duplicate terminal frame cannot silently succeed.
-        check(terminal == null) { "Unexpected event after model end" }
+        checkProtocol(terminal == null, "Unexpected event after model end")
         when (event) {
             is ModelEvent.Content -> onContent(event)
             is ModelEvent.End -> terminal = event.response
         }
     }
-    return checkNotNull(terminal) { "Missing model end" }
+    return terminal ?: throw ModelProtocolException("Missing model end")
 }

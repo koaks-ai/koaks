@@ -8,6 +8,7 @@ import org.koaks.ai.Message
 import org.koaks.ai.Model
 import org.koaks.ai.ModelEvent
 import org.koaks.ai.ModelResponse
+import org.koaks.ai.UnsupportedModelInputException
 import org.koaks.ai.UserMessage
 import org.koaks.ai.generate
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,13 +51,20 @@ class AgentLoop<C : Any>(
         history: suspend () -> List<Message>,
         commit: suspend (Int, TurnOutput) -> CommitStatus,
         emit: suspend (Int, EventPayload) -> Unit,
+    ): ExecutionResult = execute(ref, UserMessage(input), external, history, commit, emit)
+
+    suspend fun execute(
+        ref: ExecutionRef,
+        input: UserMessage,
+        external: C,
+        history: suspend () -> List<Message>,
+        commit: suspend (Int, TurnOutput) -> CommitStatus,
+        emit: suspend (Int, EventPayload) -> Unit,
     ): ExecutionResult {
         check(!closed.get()) { "Agent is closed" }
         require(ref.agentId == agent.id) { "Execution belongs to a different agent" }
-        val user = UserMessage(input)
-
         // onExecution.before sees this read-only snapshot before the loop loads session history.
-        val context = ExecutionContext(ref, agent, input, listOf(user), model.ref)
+        val context = ExecutionContext(ref, agent, input.text, listOf(input), model.ref, inputMessage = input)
         // The loop keeps one mutable state per execution, replacing its context as the execution progresses.
         val state = ExecutionState(context)
 
@@ -67,7 +75,7 @@ class AgentLoop<C : Any>(
             hookRegistrations.forEach { register -> register(external, state) }
             state.hooks.execution.around(recover = { error -> state.recoverExecution(error) }) {
                 val previous = history()
-                state.context = state.context.copy(messages = java.util.List.copyOf(previous + user))
+                state.context = state.context.copy(messages = java.util.List.copyOf(previous + input))
                 val outcome = runTurns(state, previous.size, dispatcher, commit, send)
                 state.recordResult(outcome)
             }
@@ -148,7 +156,9 @@ class AgentLoop<C : Any>(
                 send(Turn.ModelEnd(response.finish))
                 when (response.finish) {
                     FinishReason.Length, FinishReason.Filtered, FinishReason.Unknown ->
-                        ExecutionResult.Incomplete(state.context, response.message.text, response.finish)
+                        ExecutionResult.Incomplete(
+                            state.context, response.message.text, response.finish, state.images + response.message.images,
+                        )
 
                     FinishReason.Error -> state.failed("model_failed")
                     FinishReason.Stop, FinishReason.ToolCalls -> {
@@ -158,8 +168,9 @@ class AgentLoop<C : Any>(
                             turn.results += toolDispatcher.dispatch(call)
                         }
                         commitTurn(state, TurnOutput(response.message, turn.results), commit)
+                        state.images.addAll(response.message.images)
                         if (calls.isEmpty()) {
-                            ExecutionResult.Completed(state.context, response.message.text)
+                            ExecutionResult.Completed(state.context, response.message.text, state.images)
                         } else null
                     }
                 }
@@ -198,6 +209,7 @@ class AgentLoop<C : Any>(
             } catch (error: Exception) {
                 if (error is CancellationException || error is DeliveryFailure) throw error
                 state.context = state.context.copy(usageComplete = false)
+                if (error is UnsupportedModelInputException) throw ExecutionFailure("unsupported_input")
                 throw ExecutionFailure("model_failed")
             }
             turn.response = response

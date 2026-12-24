@@ -2,6 +2,7 @@ package org.koaks.framework
 
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.ModelResponse
+import org.koaks.ai.ReasoningEffort
 import org.koaks.ai.ToolResultBlock
 import org.koaks.ai.UserMessage
 
@@ -48,6 +49,13 @@ class ModelBefore<C : Any> internal constructor(
     private val draft: TurnState,
 ) : ExecutionBefore<C>(context) {
     val request: ModelRequest get() = draft.candidate
+
+    /** Override the effort for this call only. Null falls back to the configured model. */
+    var reasoningEffort: ReasoningEffort?
+        get() = request.reasoningEffort
+        set(value) {
+            draft.candidate = request.copy(reasoningEffort = value)
+        }
 
     /** Multiple policies can only tighten the candidate's output cap. */
     fun limitOutputTokens(max: Int) {

@@ -1,0 +1,6 @@
+{"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}
+{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"save","arguments":"{\"ti"}}]},"finish_reason":null}]}
+{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"tle\":\"Koaks\"}"}}]},"finish_reason":null}]}
+{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+{"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20},"completion_tokens_details":{"reasoning_tokens":4}}}
+[DONE]

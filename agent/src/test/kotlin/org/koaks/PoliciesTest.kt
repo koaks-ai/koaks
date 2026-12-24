@@ -27,6 +27,31 @@ class PoliciesTest {
     private val owner = SessionOwner("acme", "bob")
 
     @Test
+    fun perTurnEffortResetsAndKeepsTheOutputCap() = runBlocking<Unit> {
+        val llm = Script(listOf(calls(call), answer(), answer()))
+        val assistant = agent {
+            model = llm
+            reasoningEffort = ReasoningEffort.Medium
+            tools { tool("lookup", "read") { "found" } }
+            hooks {
+                onModel {
+                    before {
+                        it.limitOutputTokens(64)
+                        if (it.context.execution.turn == 2) it.reasoningEffort = ReasoningEffort.XHigh
+                    }
+                }
+            }
+        }
+        assertIs<ExecutionResult.Completed>(assistant.run("first"))
+        assertIs<ExecutionResult.Completed>(assistant.run("second"))
+        assertEquals(
+            listOf(ReasoningEffort.Medium, ReasoningEffort.XHigh, ReasoningEffort.Medium),
+            llm.requests.map { it.reasoningEffort },
+        )
+        assertTrue(llm.requests.all { it.maxOutputTokens == 64 })
+    }
+
+    @Test
     fun concurrentExecutionsHaveIndependentToolContextsAndInstructions() = runBlocking<Unit> {
         val llm = Script(listOf(calls(call), calls(call), answer("second"), answer("first")))
         val waiting = CompletableDeferred<Unit>()
@@ -109,6 +134,24 @@ class PoliciesTest {
         assertEquals(listOf<Int?>(7, 4), llm.requests.map { it.maxOutputTokens })
         assertEquals(listOf(1, 3, 5), seen.map { it.messages.size })
         assertTrue(seen.all { it.tools.single().name == "lookup" })
+    }
+
+    @Test
+    fun cachedAndReasoningTokensAreAlreadyInTheBudgetTotals() = runBlocking<Unit> {
+        val llm = Script(listOf(calls(call, usage = Usage(30, 10, 20, 0, 4)), answer()))
+        val assistant = agent {
+            model = llm
+            limits {
+                strict = true
+                maxTotalTokens = 100
+                estimateInputTokens = { 15 }
+            }
+            tools { tool("lookup", "read") { "found" } }
+        }
+        val result = assertIs<ExecutionResult.Completed>(assistant.run("hello"))
+        assertEquals(45, llm.requests.last().maxOutputTokens)
+        assertEquals(Usage(35, 17), result.usage)
+        assertTrue(result.usageComplete)
     }
 
     @Test

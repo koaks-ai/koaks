@@ -6,7 +6,7 @@ This guide applies to the entire repository. Koaks is a server-side Kotlin/JVM a
 
 - Read the [README](README.md) or its [Chinese edition](README-zh.md) for current usage, then inspect the relevant source and tests.
 - The [design document](docs/koaks-2.0-design.md) describes the target architecture. Read the relevant section and [acceptance criteria](docs/koaks-2.0-design.md#%E5%AE%9E%E7%8E%B0%E4%B8%8E%E9%AA%8C%E6%94%B6) before implementing a feature. Some proposed APIs are still pending.
-- The loop supports multi-turn execution, typed local tools, approvals, context and budget policies, and in-memory sessions. Subagents, provider adapters, and persistent storage are planned.
+- The loop supports multi-turn execution, typed local tools, approvals, context and budget policies, and in-memory sessions. Subagents and persistent storage are planned.
 
 ## Module boundaries
 
@@ -15,7 +15,7 @@ This guide applies to the entire repository. Koaks is a server-side Kotlin/JVM a
 | [agent](agent/src/main/kotlin/org/koaks) | Exposes `Agent`, `AgentScope`, and the `agent { }` DSL. Connects the loop to the runtime. Implement built-in plugins here. | `framework`, `runtime` |
 | [runtime](runtime/src/main/kotlin/org/koaks/runtime) | `AgentRuntime` assigns execution IDs, coordinates session access, and orders events. `SessionStore` handles storage. | `framework` |
 | [framework](framework/src/main/kotlin/org/koaks/framework) | `AgentLoop` drives execution. This module defines the contracts for contexts, hooks, events, and results. | `ai-api` |
-| [ai-api](ai-api/src/main/kotlin/org/koaks/ai) | Defines the standalone `Model` interface, messages, content blocks, and model event streams. | None |
+| [ai-api](ai-api/src/main/kotlin/org/koaks/ai) | Defines the standalone `Model` interface, messages, content blocks, and model event streams. Includes OpenAI and Anthropic adapters in `org.koaks.ai.providers`. | None in production. Integration tests use `agent`. |
 
 The Gradle entry module is `:agent`. It publishes as `org.koaks:koaks` and exposes its public API in the `org.koaks` package.
 
