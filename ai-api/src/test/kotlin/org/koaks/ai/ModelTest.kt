@@ -1,5 +1,6 @@
 package org.koaks.ai
 
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
@@ -33,11 +34,22 @@ class ModelTest {
     }
 
     @Test
-    fun rejectsMissingDuplicateOrNonFinalEnd() {
-        runBlocking {
-            assertFailsWith<IllegalStateException> { model().generate(request) }
-            assertFailsWith<IllegalStateException> { model(end, end).generate(request) }
-            assertFailsWith<IllegalStateException> { model(end, ModelEvent.TextStart("t")).generate(request) }
+    fun generateWaitsForTheStreamToCompleteEvenAfterEnd() = runBlocking<Unit> {
+        val failure = IllegalStateException("stream failed after end")
+        val model = object : Model {
+            override val ref = ModelRef("test", "scripted", "local")
+            override fun stream(request: ModelRequest) = flow {
+                emit(end)
+                throw failure
+            }
         }
+        assertSame(failure, assertFailsWith<IllegalStateException> { model.generate(request) })
+    }
+
+    @Test
+    fun rejectsMissingDuplicateOrNonFinalEnd() = runBlocking<Unit> {
+        assertFailsWith<ModelProtocolException> { model().generate(request) }
+        assertFailsWith<ModelProtocolException> { model(end, end).generate(request) }
+        assertFailsWith<ModelProtocolException> { model(end, ModelEvent.TextStart("t")).generate(request) }
     }
 }

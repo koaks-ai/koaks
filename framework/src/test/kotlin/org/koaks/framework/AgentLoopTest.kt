@@ -113,7 +113,8 @@ class AgentLoopTest {
 
     @Test
     fun brokenStreamFailsTheTurnWithoutCommit() = runBlocking<Unit> {
-        val broken = object : Model by model {
+        val broken = object : Model {
+            override val ref = model.ref
             override fun stream(request: ModelRequest) = flow {
                 emit(ModelEvent.ReasoningStart("r"))
                 emit(ModelEvent.ReasoningDelta("r", "summary"))
@@ -133,12 +134,14 @@ class AgentLoopTest {
         assertEquals(0, commits)
         assertEquals(
             listOf(
-                Turn.Start,
-                Reasoning.Start("r"),
-                Reasoning.Delta("r", "summary"),
-                Reasoning.End("r", "summary"),
-                Text.Start("text"),
-                Turn.End(TurnStatus.Failed, CommitStatus.NotCommitted, null),
+                TurnStart,
+                ModelStart("test", "scripted"),
+                ReasoningStart("r"),
+                ReasoningDelta("r", "summary"),
+                ReasoningEnd("r", "summary"),
+                TextStart("text"),
+                ModelEnd(ModelStatus.Failed),
+                TurnEnd(TurnStatus.Failed, CommitStatus.NotCommitted, null),
             ),
             events,
         )
@@ -155,6 +158,6 @@ class AgentLoopTest {
         )
         assertEquals("commit_unknown", assertIs<ExecutionResult.Failed>(result).reason)
         assertEquals(0, result.completedTurns)
-        assertEquals(Turn.End(TurnStatus.Failed, CommitStatus.Unknown, null), events.last())
+        assertEquals(TurnEnd(TurnStatus.Failed, CommitStatus.Unknown, null), events.last())
     }
 }

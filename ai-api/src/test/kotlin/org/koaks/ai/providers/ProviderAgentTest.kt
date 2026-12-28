@@ -48,13 +48,21 @@ class ProviderAgentTest {
             }.use { server ->
                 val editor = Editor(server.model(name), key, true)
                 val events = editor.assistant.stream("save", key.sessionId).toList()
-                val result = assertIs<ExecutionResult.Completed>(assertIs<Execution.End>(events.last().payload).result)
+                val result = assertIs<ExecutionResult.Completed>(assertIs<ExecutionEnd>(events.last().payload).result)
                 assertEquals(2, result.completedTurns)
                 assertEquals("草稿已保存", result.text)
                 assertEquals(60L, result.usage?.inputTokens)
                 assertEquals(20L, result.usage?.outputTokens)
-                assertEquals(1, events.count { it.payload is Tool.Start })
-                assertEquals(1, events.count { it.payload is Execution.End })
+                assertEquals(1, events.count { it.payload is ToolStart })
+                assertEquals(1, events.count { it.payload is ExecutionEnd })
+                val payloads = events.map { it.payload }
+                assertEquals(ToolInputStart("c1", "save"), payloads.filterIsInstance<ToolInputStart>().single())
+                val fragments = payloads.filterIsInstance<ToolInputDelta>()
+                assertTrue(fragments.all { it.callId == "c1" })
+                assertEquals("""{"title":"Koaks"}""", fragments.joinToString("") { it.delta })
+                assertEquals(ToolInputEnd("c1"), payloads.filterIsInstance<ToolInputEnd>().single())
+                assertTrue(payloads.indexOf(ToolInputEnd("c1")) < payloads.indexOfFirst { it is ModelEnd })
+                assertTrue(payloads.indexOfFirst { it is ModelEnd } < payloads.indexOfFirst { it is InteractionRequested })
                 for (secret in listOf("private-marker", "private-output", "test-key", "Koaks")) {
                     assertFalse(secret in events.toString())
                 }
@@ -83,16 +91,20 @@ class ProviderAgentTest {
             TestServer { exchange, _ -> exchange.reply(data) }.use { server ->
                 val editor = Editor(server.model(name), key, true)
                 val events = editor.assistant.stream("save", key.sessionId).toList()
-                val result = assertIs<Execution.End>(events.last().payload).result
+                val result = assertIs<ExecutionEnd>(events.last().payload).result
+                val modelEnd = events.map { it.payload }.filterIsInstance<ModelEnd>().single()
                 if (scenario == "length") {
                     assertEquals(FinishReason.Length, assertIs<ExecutionResult.Incomplete>(result).reason)
-                    assertTrue(events.any { it.payload == Turn.ModelEnd(FinishReason.Length) })
+                    assertEquals(ModelStatus.Incomplete, modelEnd.status)
+                    assertEquals(FinishReason.Length, modelEnd.reason)
                 } else {
                     assertIs<ExecutionResult.Failed>(result)
-                    assertTrue(events.none { it.payload is Turn.ModelEnd })
+                    assertEquals(ModelEnd(ModelStatus.Failed), modelEnd)
                 }
                 assertEquals(0, result.completedTurns)
-                assertTrue(events.none { it.payload is Tool.Requested })
+                assertTrue(events.none {
+                    it.payload is ToolStart || it.payload is ToolEnd || it.payload is InteractionRequested
+                })
                 assertNull(editor.store.load(key))
                 assertTrue(editor.approvals.isEmpty() && editor.writes.isEmpty())
                 assertEquals(1, server.requests.size)
@@ -126,7 +138,7 @@ class ProviderAgentTest {
                 val failure = IllegalStateException("downstream failed")
                 assertSame(failure, assertFailsWith<IllegalStateException> {
                     editor.assistant.stream("hello", key.sessionId).collect {
-                        if (it.payload is Text.Delta) throw failure
+                        if (it.payload is TextDelta) throw failure
                     }
                 })
                 assertNull(editor.store.load(key))

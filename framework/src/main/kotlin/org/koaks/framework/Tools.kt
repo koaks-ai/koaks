@@ -15,8 +15,8 @@ class ToolDefinition<C : Any, I : Any>(
 ) {
     internal fun bind(external: C) = BoundTool(schema) { json ->
         val input = decode(json)
-        PreparedTool { snapshot, id, progress ->
-            ToolContext(AgentContext(snapshot, external), id, progress).execute(input)
+        PreparedTool { snapshot, id, events ->
+            ToolContext(AgentContext(snapshot, external), id, events).execute(input)
         }
     }
 }
@@ -24,7 +24,7 @@ class ToolDefinition<C : Any, I : Any>(
 internal class BoundTool(val schema: ToolSchema, val prepare: (String) -> PreparedTool)
 
 internal fun interface PreparedTool {
-    suspend fun invoke(snapshot: ExecutionContext, callId: String, progress: suspend (String) -> Unit): String
+    suspend fun invoke(snapshot: ExecutionContext, callId: String, events: ExecutionEvents): String
 }
 
 /** Only available to the approved executor. Report progress from the calling coroutine. */
@@ -32,10 +32,10 @@ internal fun interface PreparedTool {
 class ToolContext<C : Any> internal constructor(
     val context: AgentContext<C>,
     val callId: String,
-    private val report: suspend (String) -> Unit,
+    val events: ExecutionEvents,
 ) {
     /** Sends a public, application-redacted summary to the collector. */
-    suspend fun progress(summary: String) = report(summary)
+    suspend fun progress(summary: String) = events.toolProgress(callId, summary)
 
     /** Reports a known business error that the model can recover from. */
     fun fail(message: String): Nothing = throw ToolFailure(message)
@@ -44,8 +44,8 @@ class ToolContext<C : Any> internal constructor(
 internal class ToolFailure(val detail: String) : RuntimeException(null, null, false, false)
 internal class ToolDenied(val reason: String) : RuntimeException(null, null, false, false)
 
-/** Only a known business error is safe to return to the model. Unknown outcomes stop the execution. */
-enum class ToolStatus { Success, Error, Unknown }
+/** Failed is a known business error, Skipped never started, and Unknown stops the execution. */
+enum class ToolStatus { Success, Failed, Skipped, Unknown }
 
 /** Arguments are fixed before authorization. The handler receives the application's full context. */
 class ApprovalRequest<C : Any>(val context: AgentContext<C>, val call: ToolCallBlock) {
@@ -64,7 +64,11 @@ internal class ToolAttempt(val call: ToolCallBlock) {
 }
 
 /** A validated local call. Any denial wins over all requests for confirmation. */
-class ToolBefore<C : Any> internal constructor(val context: AgentContext<C>, private val attempt: ToolAttempt) {
+class ToolBefore<C : Any> internal constructor(
+    val context: AgentContext<C>,
+    val events: ExecutionEvents,
+    private val attempt: ToolAttempt,
+) {
     val call get() = attempt.call
     val name get() = call.name
     val callId get() = call.callId

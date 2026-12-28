@@ -1,0 +1,4 @@
+# Copy to examples/local.properties and choose a model with tool calling.
+responses.baseUrl=https://api.openai.com/v1
+responses.model=
+responses.apiKey=

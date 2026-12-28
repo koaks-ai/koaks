@@ -16,6 +16,7 @@ This guide applies to the entire repository. Koaks is a server-side Kotlin/JVM a
 | [runtime](runtime/src/main/kotlin/org/koaks/runtime) | `AgentRuntime` assigns execution IDs, coordinates session access, and orders events. `SessionStore` handles storage. | `framework` |
 | [framework](framework/src/main/kotlin/org/koaks/framework) | `AgentLoop` drives execution. This module defines the contracts for contexts, hooks, events, and results. | `ai-api` |
 | [ai-api](ai-api/src/main/kotlin/org/koaks/ai) | Defines the standalone `Model` interface, messages, content blocks, and model event streams. Includes OpenAI and Anthropic adapters in `org.koaks.ai.providers`. | None in production. Integration tests use `agent`. |
+| [examples](examples/src/main/kotlin/examples) | Runnable JVM examples. Excluded from Maven publishing. | `agent` |
 
 The Gradle entry module is `:agent`. It publishes as `org.koaks:koaks` and exposes its public API in the `org.koaks` package.
 
@@ -28,7 +29,7 @@ The Gradle entry module is `:agent`. It publishes as `org.koaks:koaks` and expos
 
 ## Execution and sessions
 
-- `stream()` returns a cold flow. Each collection starts a new execution. `run()` collects once and returns the result from `Execution.End`. When a caller needs both progress and the final result, handle both in the same collection to avoid duplicate execution.
+- `stream()` returns a cold flow. Each collection starts a new execution. `run()` collects once and returns the result from `ExecutionEnd`. When a caller needs both progress and the final result, handle both in the same collection to avoid duplicate execution.
 - `Model.generate()` consumes `Model.stream()`. Each model stream must end with exactly one `ModelEvent.End`. Only expose content intended for display. Keep credentials, raw protocol frames, and private reasoning out of public events.
 - `onAgent` uses `created` and `closed` for the instance lifecycle. For `onExecution`, `onTurn`, `onModel`, and `onTool`, invoke `before` callbacks in registration order. Invoke `after` callbacks in reverse order for entered blocks only. Propagate cancellation and exceptions from collectors.
 - Isolate sessions by `SessionKey(owner, agentId, sessionId)`. The owner identifies both tenant and user. Skip root session storage when the caller omits `sessionId`. If another execution holds the same session in this runtime, return `session_busy`. Only the execution that acquired the session may release it.

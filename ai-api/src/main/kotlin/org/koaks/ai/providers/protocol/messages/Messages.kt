@@ -103,7 +103,8 @@ private class MessagesDecoder(
     private class Block(val initial: BlockPayload) {
         var text: TextStream? = null
         var tool: ToolStream? = null
-        val body = StringBuilder()
+        // Signed thinking is private protocol state used only for replay.
+        val thinking = StringBuilder()
         val signature = StringBuilder()
         var complete: BlockPayload? = null
     }
@@ -150,11 +151,12 @@ private class MessagesDecoder(
         blocks[index] = block
         when (val data = payload.value) {
             is ClaudeBlock.Text -> {
-                block.text = text()
-                block.body.append(data.text)
+                val stream = text()
+                block.text = stream
+                if (data.text.isNotEmpty()) stream.append(data.text)
             }
             is ClaudeBlock.Thinking -> {
-                block.body.append(data.thinking)
+                block.thinking.append(data.thinking)
                 block.signature.append(data.signature)
             }
             is ClaudeBlock.Redacted -> Unit
@@ -170,13 +172,10 @@ private class MessagesDecoder(
 
     private suspend fun delta(block: Block, delta: BlockDelta) {
         when (delta) {
-            is BlockDelta.Text -> {
-                block.body.append(delta.text)
-                block.text?.append(delta.text) ?: malformed("Unexpected text delta")
-            }
+            is BlockDelta.Text -> block.text?.append(delta.text) ?: malformed("Unexpected text delta")
             is BlockDelta.Thinking -> {
                 expect(block.initial.value is ClaudeBlock.Thinking, "Unexpected thinking delta")
-                block.body.append(delta.thinking)
+                block.thinking.append(delta.thinking)
             }
             is BlockDelta.Signature -> {
                 expect(block.initial.value is ClaudeBlock.Thinking, "Unexpected signature delta")
@@ -189,14 +188,10 @@ private class MessagesDecoder(
 
     private suspend fun close(block: Block) {
         val completed = when (val data = block.initial.value) {
-            is ClaudeBlock.Text -> {
-                val value = block.body.toString()
-                block.text?.end(value)
-                ClaudeBlock.Text(value)
-            }
+            is ClaudeBlock.Text -> ClaudeBlock.Text(checkNotNull(block.text).end())
             is ClaudeBlock.Thinking -> {
                 expect(block.signature.isNotEmpty(), "Missing thinking signature")
-                ClaudeBlock.Thinking(block.body.toString(), block.signature.toString())
+                ClaudeBlock.Thinking(block.thinking.toString(), block.signature.toString())
             }
             is ClaudeBlock.Call -> {
                 val call = checkNotNull(block.tool)

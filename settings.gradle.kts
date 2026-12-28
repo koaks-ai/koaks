@@ -13,4 +13,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "koaks"
 
-include("ai-api", "framework", "runtime", "agent")
+include("ai-api", "framework", "runtime", "agent", "examples")

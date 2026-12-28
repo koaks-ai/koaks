@@ -139,7 +139,7 @@ class MultimodalTest {
                     tools { tool<Save>("save", "Save") { draft -> draft.title } }
                 }
                 val events = assistant.stream(input, key.sessionId).toList()
-                assertIs<ExecutionResult.Completed>(assertIs<Execution.End>(events.last().payload).result)
+                assertIs<ExecutionResult.Completed>(assertIs<ExecutionEnd>(events.last().payload).result)
                 assertFalse("AQID" in events.toString())
                 assertSame(input, snapshots.single())
                 assertSame(input, store.load(key)!!.turns.first().input)

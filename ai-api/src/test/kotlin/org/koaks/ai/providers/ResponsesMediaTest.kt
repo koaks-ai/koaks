@@ -62,11 +62,11 @@ class ResponsesMediaTest {
                 model = provider.responses("demo", ImageGeneration(partialImages = 1))
             }
             val events = assistant.stream("paint", "s").toList()
-            assertEquals(1, events.count { it.payload is Image.Preview })
-            assertEquals(1, events.count { it.payload is Image.End })
-            val result = assertIs<ExecutionResult.Completed>(assertIs<Execution.End>(events.last().payload).result)
+            assertEquals(1, events.count { it.payload is ImagePreview })
+            assertEquals(1, events.count { it.payload is ImageEnd })
+            val result = assertIs<ExecutionResult.Completed>(assertIs<ExecutionEnd>(events.last().payload).result)
             assertEquals(png, assertIs<MediaSource.Inline>(result.images.single().source).base64)
-            assertTrue(events.none { it.payload is Tool.Requested })
+            assertTrue(events.none { it.payload is ToolInputStart || it.payload is ToolStart })
             assertFalse("ig-private" in events.toString())
             assertFalse(png in events.toString())
             val next = assertIs<ExecutionResult.Completed>(assistant.run("describe it", "s"))
@@ -86,8 +86,8 @@ class ResponsesMediaTest {
                     model = OpenAI("test", server.url, server.client).responses("demo", ImageGeneration())
                 }
                 val events = assistant.stream("draw").toList()
-                assertTrue(events.none { it.payload is Image.End })
-                val result = assertIs<Execution.End>(events.last().payload).result
+                assertTrue(events.none { it.payload is ImageEnd })
+                val result = assertIs<ExecutionEnd>(events.last().payload).result
                 if (scenario == partial) assertTrue(assertIs<ExecutionResult.Incomplete>(result).images.isEmpty())
                 else assertIs<ExecutionResult.Failed>(result)
                 assertEquals(0, result.completedTurns)
@@ -107,10 +107,13 @@ class ResponsesMediaTest {
             }
             val message = UserMessage(VideoBlock(MediaSource.FileId("file-1")), TextBlock("watch"))
             val events = assistant.stream(message).toList()
-            val result = assertIs<ExecutionResult.Completed>(assertIs<Execution.End>(events.last().payload).result)
+            val result = assertIs<ExecutionResult.Completed>(assertIs<ExecutionEnd>(events.last().payload).result)
             assertEquals("done", result.text)
             assertEquals(1, server.requests.size)
-            assertTrue(events.none { it.payload is Tool.Requested || it.payload is Approval.Requested })
+            assertTrue(events.none {
+                it.payload is ToolInputStart || it.payload is ToolInputDelta || it.payload is ToolInputEnd ||
+                    it.payload is ToolStart || it.payload is ToolEnd || it.payload is InteractionRequested
+            })
             assertFalse("private-frame" in events.toString())
             assertFalse("file-1" in events.toString())
             assertEquals(2, server.requests.single().getValue("tools").jsonArray.size)

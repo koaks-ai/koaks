@@ -4,7 +4,7 @@ import org.koaks.ai.FinishReason
 import org.koaks.ai.ImageBlock
 import org.koaks.ai.Usage
 
-/** Outcome of a started turn, reported by [Turn.End]. */
+/** Outcome of a started turn, reported by [TurnEnd]. */
 enum class TurnStatus { Completed, Incomplete, Failed }
 
 /**
@@ -15,7 +15,7 @@ enum class TurnStatus { Completed, Incomplete, Failed }
 enum class CommitStatus { NotRequired, NotCommitted, Committed, Conflict, Failed, Unknown }
 
 /**
- * Outcome carried by [Execution.End]. Cancellation and collector exceptions propagate separately.
+ * Outcome carried by [ExecutionEnd]. Cancellation and collector exceptions propagate separately.
  * [completedTurns] counts successful turns, including those completed without session storage.
  */
 sealed class ExecutionResult(

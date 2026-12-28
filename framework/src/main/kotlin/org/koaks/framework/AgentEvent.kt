@@ -1,8 +1,9 @@
 package org.koaks.framework
 
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import org.koaks.ai.FinishReason
 import org.koaks.ai.ImageBlock
-import org.koaks.ai.ModelEvent
 import org.koaks.ai.Usage
 
 /**
@@ -21,73 +22,69 @@ data class AgentEvent(
 /** Match this value to handle both lifecycle events and incremental content. */
 sealed interface EventPayload
 
-/** [Start] precedes session acquisition. [End] carries the final result, including a busy-session failure. */
-object Execution {
-    data object Start : EventPayload
-    data class End(val result: ExecutionResult) : EventPayload
-}
+/** Emitted before session acquisition. */
+data object ExecutionStart : EventPayload
+data class ExecutionProgress(val summary: String, val completed: Int? = null, val total: Int? = null) : EventPayload
 
-/** Events for a turn that passed its pre-call checks. A skipped candidate emits no turn events. */
-object Turn {
-    data object Start : EventPayload
+/** Carries the final result, including a busy-session failure. */
+data class ExecutionEnd(val result: ExecutionResult) : EventPayload
 
-    /** The model stream ended with a valid response. The commit outcome is still pending. */
-    data class ModelEnd(val reason: FinishReason) : EventPayload
+/** A turn starts only after it passes its pre-call checks. */
+data object TurnStart : EventPayload
 
-    /** Reports the turn outcome and commit status after the turn hooks have unwound. */
-    data class End(val status: TurnStatus, val commitStatus: CommitStatus, val usage: Usage?) : EventPayload
-}
+/** Reports the turn outcome and commit status after the turn hooks have unwound. */
+data class TurnEnd(val status: TurnStatus, val commitStatus: CommitStatus, val usage: Usage?) : EventPayload
+
+enum class ModelStatus { Completed, Incomplete, Failed }
+
+data class ModelStart(val provider: String, val modelId: String) : EventPayload
+
+/** A failed stream can have no valid finish signal. Usage is also included in [TurnEnd]. */
+data class ModelEnd(val status: ModelStatus, val reason: FinishReason? = null, val usage: Usage? = null) : EventPayload
+
+/** Metadata about the actual request, without instructions, retrieved text or message bodies. */
+data class ContextInjected(val source: String, val count: Int, val estimatedTokens: Long? = null) : EventPayload
+data class ContextTrimmed(val removedMessages: Int, val remainingMessages: Int, val reason: String? = null) : EventPayload
 
 /**
- * Group fragments by execution, turn, and block ID. Append [Delta] for live display,
- * then replace the block with the full text from [End] to avoid duplicating the answer.
+ * Group fragments by execution, turn, and block ID. Append [TextDelta] for live display,
+ * then replace the block with the full text from [TextEnd] to avoid duplicating the answer.
  */
-object Text {
-    data class Start(val blockId: String) : EventPayload
-    data class Delta(val blockId: String, val text: String) : EventPayload
-    data class End(val blockId: String, val text: String) : EventPayload
-}
+data class TextStart(val blockId: String) : EventPayload
+data class TextDelta(val blockId: String, val text: String) : EventPayload
+data class TextEnd(val blockId: String, val text: String) : EventPayload
 
 /** Generated output only. Previews are transient and are replaced by the completed image. */
-object Image {
-    data class Start(val blockId: String) : EventPayload
-    data class Preview(val blockId: String, val index: Int, val image: ImageBlock) : EventPayload
-    data class End(val blockId: String, val image: ImageBlock) : EventPayload
-}
+data class ImageStart(val blockId: String) : EventPayload
+data class ImagePreview(val blockId: String, val index: Int, val image: ImageBlock) : EventPayload
+data class ImageEnd(val blockId: String, val image: ImageBlock) : EventPayload
 
-/** Public reasoning follows the same block protocol as [Text] and may be absent. */
-object Reasoning {
-    data class Start(val blockId: String) : EventPayload
-    data class Delta(val blockId: String, val text: String) : EventPayload
-    data class End(val blockId: String, val text: String) : EventPayload
-}
+/** Public reasoning follows the same block protocol as [TextStart] and may be absent. */
+data class ReasoningStart(val blockId: String) : EventPayload
+data class ReasoningDelta(val blockId: String, val text: String) : EventPayload
+data class ReasoningEnd(val blockId: String, val text: String) : EventPayload
 
-/** Public tool events omit arguments, credentials and result text. */
-object Tool {
-    data class Requested(val callId: String, val name: String) : EventPayload
-    data class Invalid(val callId: String, val reason: String) : EventPayload
-    data class Denied(val callId: String, val reason: String) : EventPayload
-    data class Start(val callId: String, val name: String) : EventPayload
-    data class Progress(val callId: String, val summary: String) : EventPayload
-    data class End(val callId: String, val status: ToolStatus) : EventPayload
-}
+/** The model is generating arguments. Only [ToolStart] marks entry into local tool execution. */
+data class ToolInputStart(val callId: String, val name: String) : EventPayload
 
-/** Observers can display this notification. The configured handler alone makes the decision. */
-object Approval {
-    data class Requested(val callId: String, val name: String) : EventPayload
-}
+/** Raw, possibly incomplete JSON. Redact before logging or forwarding outside the application. */
+data class ToolInputDelta(override val callId: String, val delta: String) : EventPayload, RedactedToolInput()
 
-// Map each public field explicitly so provider-specific data stays inside the model layer.
-internal fun ModelEvent.Content.toPayload(): EventPayload? = when (this) {
-    is ModelEvent.TextStart -> Text.Start(blockId)
-    is ModelEvent.TextDelta -> Text.Delta(blockId, text)
-    is ModelEvent.TextEnd -> Text.End(blockId, text)
-    is ModelEvent.ImageStart -> Image.Start(blockId)
-    is ModelEvent.ImagePreview -> Image.Preview(blockId, index, image)
-    is ModelEvent.ImageEnd -> Image.End(blockId, image)
-    is ModelEvent.ReasoningStart -> Reasoning.Start(blockId)
-    is ModelEvent.ReasoningDelta -> Reasoning.Delta(blockId, text)
-    is ModelEvent.ReasoningEnd -> Reasoning.End(blockId, text)
-    is ModelEvent.ToolInputStart, is ModelEvent.ToolInputDelta, is ModelEvent.ToolInputEnd,
-    is ModelEvent.ToolInputError, is ModelEvent.ToolCall, is ModelEvent.ToolResult -> null
-}
+/** Closes the argument stream. Validation and authorization may still fail. */
+data class ToolInputEnd(val callId: String) : EventPayload
+
+data class ToolStart(val callId: String, val name: String) : EventPayload
+data class ToolProgress(val callId: String, val summary: String) : EventPayload
+
+/** Skipped calls have no [ToolStart]. Only public reason codes belong here. */
+data class ToolEnd(val status: ToolStatus, val callId: String, val name: String, val reason: String? = null) : EventPayload
+
+/** Answered includes a negative answer. The tool events report the authorization outcome. */
+enum class InteractionStatus { Answered, TimedOut, Failed }
+
+/** Approval notifications carry neither the response nor the authority to resume execution. */
+data class InteractionRequested(val interactionId: String, val callId: String, val name: String) : EventPayload
+data class InteractionResolved(val interactionId: String, val callId: String, val status: InteractionStatus) : EventPayload
+
+/** Application-defined public data. Use a namespaced name such as "retrieval.completed". */
+data class Custom(val name: String, val data: JsonElement = JsonNull) : EventPayload

@@ -8,9 +8,7 @@ plugins {
 }
 
 subprojects {
-    apply(plugin = "java-library")
     apply(plugin = "org.jetbrains.kotlin.jvm")
-    apply(plugin = "com.vanniktech.maven.publish")
 
     extensions.configure<KotlinJvmProjectExtension> {
         jvmToolchain(21)
@@ -26,6 +24,11 @@ subprojects {
     tasks.withType<Test>().configureEach {
         useJUnitPlatform()
     }
+}
+
+configure(subprojects - project(":examples")) {
+    apply(plugin = "java-library")
+    apply(plugin = "com.vanniktech.maven.publish")
 
     extensions.configure<MavenPublishBaseExtension> {
         publishToMavenCentral()

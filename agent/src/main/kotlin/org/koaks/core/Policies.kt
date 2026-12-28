@@ -74,10 +74,11 @@ class PermissionsScope<C : Any> internal constructor() {
         }
     }
 
-    internal fun confirmation(): (suspend (ApprovalRequest<C>) -> Boolean)? {
+    // Preserve a timeout as null so the loop can distinguish it from a negative answer.
+    internal fun confirmation(): (suspend (ApprovalRequest<C>) -> Boolean?)? {
         val timeout = timeoutMillis ?: return handler
         require(timeout > 0) { "permissions.timeoutMillis must be positive" }
         val confirm = handler ?: return null
-        return { request -> withTimeoutOrNull(timeout.milliseconds) { confirm(request) } ?: false }
+        return { request -> withTimeoutOrNull(timeout.milliseconds) { confirm(request) } }
     }
 }

@@ -11,9 +11,31 @@ interface Model {
 
     /**
      * Streams one generation. On normal completion, emit exactly one [ModelEvent.End] as the
-     * last event, after incorporating any trailing usage data. Use [generate] to collect the result.
+     * last event, after incorporating any trailing usage data. Use [eventModel] for new adapters
+     * so tool input boundaries and executor identities are consistent across protocols.
      */
     fun stream(request: ModelRequest): Flow<ModelEvent>
+
+    /**
+     * Collects [stream] once, forwards content to [onContent], and returns the response from
+     * [ModelEvent.End] after the stream completes. Stream and callback exceptions propagate.
+     *
+     * @throws ModelProtocolException if the stream omits [ModelEvent.End] or emits anything after it.
+     */
+    suspend fun generate(
+        request: ModelRequest,
+        onContent: suspend (ModelEvent.Content) -> Unit = {},
+    ): ModelResponse {
+        var terminal: ModelResponse? = null
+        stream(request).collect { event ->
+            checkProtocol(terminal == null, "Unexpected event after model end")
+            when (event) {
+                is ModelEvent.Content -> onContent(event)
+                is ModelEvent.End -> terminal = event.response
+            }
+        }
+        return terminal ?: throw ModelProtocolException("Missing model end")
+    }
 }
 
 /** [None] explicitly requests no reasoning on models that support it. */

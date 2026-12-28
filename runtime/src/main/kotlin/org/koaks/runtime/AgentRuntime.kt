@@ -6,9 +6,10 @@ import org.koaks.ai.UserMessage
 import org.koaks.framework.AgentEvent
 import org.koaks.framework.AgentLoop
 import org.koaks.framework.CommitStatus
-import org.koaks.framework.Execution
+import org.koaks.framework.ExecutionEnd
 import org.koaks.framework.ExecutionRef
 import org.koaks.framework.ExecutionResult
+import org.koaks.framework.ExecutionStart
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -47,12 +48,12 @@ class AgentRuntime(private val store: SessionStore = InMemorySessionStore()) {
         }
         val ref = ExecutionRef(loop.agent.id, UUID.randomUUID().toString(), sessionId)
         var seq = 0L
-        emit(AgentEvent(ref, ++seq, null, Execution.Start))
+        emit(AgentEvent(ref, ++seq, null, ExecutionStart))
 
         // A rejected execution must exit before the finally block that releases the owner's key.
         if (key != null && !active.add(key)) {
             val failure = ExecutionResult.Failed(ref.executionId, "session_busy")
-            emit(AgentEvent(ref, ++seq, null, Execution.End(failure)))
+            emit(AgentEvent(ref, ++seq, null, ExecutionEnd(failure)))
             return@flow
         }
 
@@ -87,6 +88,6 @@ class AgentRuntime(private val store: SessionStore = InMemorySessionStore()) {
             if (key != null) active.remove(key)
         }
         // A collector can start the next request as soon as it receives the terminal event.
-        emit(AgentEvent(ref, ++seq, null, Execution.End(result)))
+        emit(AgentEvent(ref, ++seq, null, ExecutionEnd(result)))
     }
 }

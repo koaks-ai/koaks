@@ -1,6 +1,6 @@
 package org.koaks.ai
 
-/** Positions are reserved on first sight, including calls whose arguments finish out of order. */
+/** Assembles one assistant message from normalized content, in order of first appearance. */
 internal class ResponseFold {
     private val blocks = mutableListOf<ContentBlock?>()
     private val text = mutableMapOf<String, TextSlot>()
@@ -14,11 +14,12 @@ internal class ResponseFold {
         fun block(value: String): ContentBlock = if (reasoning) ReasoningBlock(value) else TextBlock(value)
     }
 
-    private class InputSlot(val index: Int, val name: String, var closed: Boolean = false)
+    private class InputSlot(val index: Int, val name: String, val executor: ToolExecutor)
 
     private fun reserve(): Int = blocks.size.also { blocks.add(null) }
 
-    fun accept(event: ModelEvent.Content) {
+    /** Return the missing opening boundary if the adapter supplied a complete call on its own. */
+    fun accept(event: ModelEvent.Content): ModelEvent.ToolCallStart? {
         when (event) {
             is ModelEvent.TextStart -> start(event.blockId, false)
             is ModelEvent.ReasoningStart -> start(event.blockId, true)
@@ -35,21 +36,26 @@ internal class ResponseFold {
                 checkProtocol(event.index >= 0, "Invalid image preview index")
             }
             is ModelEvent.ImageEnd -> blocks[imageSlot(event.blockId)] = event.image
-            is ModelEvent.ToolInputStart -> {
+            is ModelEvent.ToolCallStart -> {
                 val id = event.callId
-                checkProtocol(id.isNotBlank() && id !in inputs && id !in calls, "Invalid tool input id")
-                inputs[id] = InputSlot(reserve(), event.name)
+                checkProtocol(
+                    id.isNotBlank() && event.name.isNotBlank() && id !in inputs && id !in calls,
+                    "Invalid tool call identity",
+                )
+                inputs[id] = InputSlot(reserve(), event.name, event.executor)
             }
-            is ModelEvent.ToolInputDelta -> input(event.callId)
-            is ModelEvent.ToolInputEnd -> input(event.callId).closed = true
-            is ModelEvent.ToolInputError -> call(ToolCallBlock(event.callId, event.name, input = null))
-            is ModelEvent.ToolCall -> call(event.call)
+            is ModelEvent.ToolCallDelta -> {
+                val slot = inputs[event.callId] ?: throw ModelProtocolException("No open tool input")
+                checkProtocol(slot.executor == event.executor, "Changed tool executor")
+            }
+            is ModelEvent.ToolCallEnd -> return call(event.call)
             is ModelEvent.ToolResult -> {
                 val id = event.result.callId
                 checkProtocol(calls[id] == ToolExecutor.Provider && results.add(id), "Unpaired provider result")
                 blocks.add(event.result)
             }
         }
+        return null
     }
 
     private fun imageSlot(id: String): Int {
@@ -73,27 +79,25 @@ internal class ResponseFold {
         return slot
     }
 
+    fun accumulatedText(id: String, reasoning: Boolean): String = slot(id, reasoning).buffer.toString()
+
     private fun end(id: String, reasoning: Boolean, value: String) {
         val slot = slot(id, reasoning)
         blocks[slot.index] = slot.block(value)
         slot.buffer.clear()
     }
 
-    private fun input(id: String): InputSlot {
-        val slot = inputs[id] ?: throw ModelProtocolException("Missing tool input start")
-        checkProtocol(!slot.closed, "Unexpected event after tool input end")
-        return slot
-    }
-
-    private fun call(call: ToolCallBlock) {
+    private fun call(call: ToolCallBlock): ModelEvent.ToolCallStart? {
         val id = call.callId
         checkProtocol(id.isNotBlank() && id !in calls && call.name.isNotBlank(), "Invalid tool call")
+        checkProtocol(call.executor == ToolExecutor.Local || call.input != null, "Malformed hosted tool input")
         val slot = inputs.remove(id)
         if (slot != null) {
-            checkProtocol(slot.closed && slot.name == call.name, "Inconsistent tool input")
+            checkProtocol(slot.name == call.name && slot.executor == call.executor, "Inconsistent tool input")
         }
         blocks[slot?.index ?: reserve()] = call
         calls[id] = call.executor
+        return if (slot == null) ModelEvent.ToolCallStart(id, call.name, call.executor) else null
     }
 
     fun complete(status: ModelFinish): ModelResponse {

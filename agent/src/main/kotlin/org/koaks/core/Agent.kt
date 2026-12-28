@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.last
 import org.koaks.ai.UserMessage
 import org.koaks.framework.AgentEvent
 import org.koaks.framework.AgentLoop
-import org.koaks.framework.Execution
+import org.koaks.framework.ExecutionEnd
 import org.koaks.framework.ExecutionResult
 import org.koaks.runtime.AgentRuntime
 import org.koaks.runtime.SessionOwner
@@ -29,11 +29,11 @@ interface Agent<C : Any> : AutoCloseable {
         run(UserMessage(input), external, sessionId)
 
     suspend fun run(input: UserMessage, external: C, sessionId: String? = null): ExecutionResult =
-        (stream(input, external, sessionId).last().payload as Execution.End).result
+        (stream(input, external, sessionId).last().payload as ExecutionEnd).result
 
     /**
      * Returns a cold flow. Each collection starts a separate execution, even for the same [sessionId].
-     * Read the result from [Execution.End] in that collection to avoid repeating the request.
+     * Read the result from [ExecutionEnd] in that collection to avoid repeating the request.
      * Session validation happens on collection. Cancellation and collector failures propagate
      * to the caller and can prevent delivery of the final event.
      */

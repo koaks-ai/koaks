@@ -19,7 +19,10 @@ fun interface Plugin<I : Any> {
 enum class HookStatus { Completed, Incomplete, Failed, Skipped, Denied, Cancelled }
 
 /** Controls available to a callback before its stage starts. */
-open class ExecutionBefore<C : Any> internal constructor(val context: AgentContext<C>) {
+open class ExecutionBefore<C : Any> internal constructor(
+    val context: AgentContext<C>,
+    val events: ExecutionEvents,
+) {
     /** Stops execution and unwinds entered hooks before returning [ExecutionResult.Stopped] to the caller. */
     fun stop(reason: String): Nothing = throw StopExecution(reason)
 }
@@ -27,27 +30,33 @@ open class ExecutionBefore<C : Any> internal constructor(val context: AgentConte
 /** A candidate turn with history loaded and the model request still unset. */
 class TurnBefore<C : Any> internal constructor(
     context: AgentContext<C>,
+    events: ExecutionEvents,
     private val draft: TurnState,
-) : ExecutionBefore<C>(context) {
-    /** Appends instructions for this request only. History stays unchanged. */
-    fun addContext(text: String) = draft.addContext(text)
-    fun addContext(parts: List<String>) = parts.forEach(::addContext)
+) : ExecutionBefore<C>(context, events) {
+    /** Appends instructions for this request only. The source label is public. */
+    fun addContext(text: String, source: String = "hook", estimatedTokens: Long? = null) =
+        draft.addContext(listOf(text), source, estimatedTokens)
+
+    /** One injection reports the number of nonblank parts and the optional estimate for the batch. */
+    fun addContext(parts: List<String>, source: String = "hook", estimatedTokens: Long? = null) =
+        draft.addContext(parts, source, estimatedTokens)
 
     /** Makes the tool available for this turn with the external value selected for this hook. */
     fun bindTool(tool: ToolDefinition<C, *>) = draft.bind(tool.bind(context.external))
 
     /** Discard complete prior exchanges from the request without splitting a tool call and result. */
-    fun dropHistory(count: Int) {
+    fun dropHistory(count: Int, reason: String? = null) {
         require(count in 0..draft.historySize && context.execution.messages[count] is UserMessage)
-        draft.dropHistory(count)
+        draft.dropHistory(count, reason)
     }
 }
 
 /** Inspect the candidate [request] here before the loop records it in [ExecutionContext.request]. */
 class ModelBefore<C : Any> internal constructor(
     context: AgentContext<C>,
+    events: ExecutionEvents,
     private val draft: TurnState,
-) : ExecutionBefore<C>(context) {
+) : ExecutionBefore<C>(context, events) {
     val request: ModelRequest get() = draft.candidate
 
     /** Override the effort for this call only. Null falls back to the configured model. */
@@ -135,7 +144,7 @@ class Hooks<C : Any> {
     fun onExecution(block: CallHooks<ExecutionBefore<C>, ExecutionAfter<C>>.() -> Unit) =
         register(
             block, ExecutionHooks::execution,
-            before = { ExecutionBefore(it) },
+            before = { ExecutionBefore(it, events) },
             after = { context, status -> ExecutionAfter(context, status, result) },
         )
 
@@ -143,7 +152,7 @@ class Hooks<C : Any> {
     fun onTurn(block: CallHooks<TurnBefore<C>, TurnAfter<C>>.() -> Unit) =
         register(
             block, ExecutionHooks::turn,
-            before = { TurnBefore(it, currentTurn) },
+            before = { TurnBefore(it, events, currentTurn) },
             after = { context, status ->
                 TurnAfter(
                     context, status, currentTurn.commitStatus, currentTurn.response,
@@ -156,7 +165,7 @@ class Hooks<C : Any> {
     fun onModel(block: CallHooks<ModelBefore<C>, ModelAfter<C>>.() -> Unit) =
         register(
             block, ExecutionHooks::model,
-            before = { ModelBefore(it, currentTurn) },
+            before = { ModelBefore(it, events, currentTurn) },
             after = { context, status -> ModelAfter(context, status, currentTurn.response) },
         )
 
@@ -164,7 +173,7 @@ class Hooks<C : Any> {
     fun onTool(block: CallHooks<ToolBefore<C>, ToolAfter<C>>.() -> Unit) =
         register(
             block, ExecutionHooks::tool,
-            before = { ToolBefore(it, checkNotNull(currentTurn.tool)) },
+            before = { ToolBefore(it, events, checkNotNull(currentTurn.tool)) },
             after = { context, status ->
                 val attempt = checkNotNull(currentTurn.tool)
                 ToolAfter(context, status, attempt.call, attempt.result)

@@ -100,7 +100,7 @@ class PoliciesTest {
         assertEquals(1, result.completedTurns)
         assertNull(result.usage)
         assertFalse(result.usageComplete)
-        assertEquals(1, events.count { it.payload == Turn.Start })
+        assertEquals(1, events.count { it.payload == TurnStart })
         assertEquals(1, llm.requests.size)
         val turn = store.load(SessionKey(owner, "editor", "chat"))!!.turns.single()
         assertEquals("found", turn.output.toolResults.single().text)
@@ -210,7 +210,10 @@ class PoliciesTest {
             }
         }
         assistant.run("old", "fr", "s")
-        assistant.run("new", "en", "s")
+        val events = assistant.stream("new", "en", "s").toList()
+        val injections = listOf(ContextInjected("instructions", 2), ContextInjected("hook", 1))
+        assertEquals(injections + injections, events.map { it.payload }.filterIsInstance<ContextInjected>())
+        assertFalse(events.toString().contains("retrieved"))
         assistant.run("follow up", "zh", "s")
         assertEquals(listOf("fr", "en", "zh"), dynamic)
         assertEquals(listOf("base\nfr\nretrieved 1", "base\nen\nretrieved 1",
@@ -227,6 +230,44 @@ class PoliciesTest {
         assertEquals(ToolResultBlock("a", "en"), messages[4])
         assertEquals("saved", assertIs<AssistantMessage>(messages[5]).text)
         assertEquals(UserMessage("follow up"), messages[6])
+    }
+
+    @Test
+    fun onlyTheEffectiveContextOfAnAdmittedTurnIsReported() = runBlocking<Unit> {
+        val llm = Script(listOf(answer(), answer(), answer()))
+        val assistant = agent {
+            id = "context"
+            sessionScope { owner }
+            model = llm
+            hooks {
+                onTurn {
+                    before {
+                        it.addContext("  ")
+                        it.addContext(listOf("private A", "", "private B"), "search", estimatedTokens = 8)
+                        if (it.context.execution.messages.size >= 5) {
+                            it.dropHistory(4, "window")
+                            it.dropHistory(2, "weaker")
+                        }
+                    }
+                }
+                onModel { before { if (it.context.execution.input == "skip") it.stop("budget") } }
+            }
+        }
+        assistant.run("first", "chat")
+        assistant.run("second", "chat")
+        val events = assistant.stream("third", "chat").toList()
+        assertEquals(listOf(
+            TurnStart, ContextInjected("search", 2, 8), ContextTrimmed(4, 1, "window"),
+            ModelStart("test", "script"),
+        ), events.drop(1).take(4).map { it.payload })
+        assertEquals(listOf(UserMessage("third")), llm.requests.last().messages)
+        assertEquals("private A\nprivate B", llm.requests.last().instructions)
+        assertFalse(events.toString().contains("private"))
+
+        val stopped = assistant.stream("skip", "chat").toList()
+        assertEquals(listOf(ExecutionStart, ExecutionEnd(stopped.result())), stopped.map { it.payload })
+        assertEquals("budget", assertIs<ExecutionResult.Stopped>(stopped.result()).reason)
+        assertEquals(3, llm.requests.size)
     }
 
     @Test
@@ -251,8 +292,8 @@ class PoliciesTest {
         assertEquals("a", failed.unknownCallId)
         assertEquals(1, failed.completedTurns)
         assertEquals(Usage(4, 6), failed.usage)
-        assertEquals(listOf(ToolStatus.Error, ToolStatus.Unknown),
-            events.mapNotNull { (it.payload as? Tool.End)?.status })
+        assertEquals(listOf(ToolStatus.Failed, ToolStatus.Unknown),
+            events.mapNotNull { (it.payload as? ToolEnd)?.status })
         assertFalse(events.toString().contains("private exception"))
         assertEquals(2, writes)
         assertIs<ExecutionResult.Completed>(assistant.run("continue", "chat"))

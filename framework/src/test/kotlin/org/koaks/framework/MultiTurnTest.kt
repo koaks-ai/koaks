@@ -29,6 +29,18 @@ class MultiTurnTest {
         }
     }
 
+    private fun toolsThenAnswer(vararg content: ModelEvent.Content) =
+        eventModel(ModelRef("test", "model", "script")) { request ->
+            if (request.messages.last() is UserMessage) {
+                for (event in content) emit(event)
+                ModelFinish(FinishReason.ToolCalls, toolResponse.usage)
+            } else {
+                emit(ModelEvent.TextStart("t"))
+                emit(ModelEvent.TextEnd("t", "done"))
+                ModelFinish(FinishReason.Stop, final.usage)
+            }
+        }
+
     private class Host {
         val events = mutableListOf<EventPayload>()
         val outputs = mutableListOf<TurnOutput>()
@@ -83,10 +95,9 @@ class MultiTurnTest {
         val blank = toolResponse.copy(message = AssistantMessage(listOf(call, call.copy(callId = " "))))
         val end = ModelEvent.End(toolResponse)
         val partial = listOf(
-            ModelEvent.ToolInputStart(call.callId, call.name),
-            ModelEvent.ToolInputDelta(call.callId, "sensitive"),
-            ModelEvent.ToolInputEnd(call.callId),
-            ModelEvent.ToolCall(call),
+            ModelEvent.ToolCallStart(call.callId, call.name),
+            ModelEvent.ToolCallDelta(call.callId, "sensitive", call.executor),
+            ModelEvent.ToolCallEnd(call),
         )
         for (tail in listOf(
             emptyList(),
@@ -103,19 +114,85 @@ class MultiTurnTest {
             assertEquals(0, host.approvals)
             assertEquals(0, host.writes)
             assertTrue(host.outputs.isEmpty())
-            assertTrue(host.events.none { it is Tool.Requested })
+            assertTrue(host.events.none { it is ToolStart || it is ToolEnd || it is InteractionRequested })
+            assertEquals("sensitive", host.events.filterIsInstance<ToolInputDelta>().single().delta)
             assertFalse(host.events.toString().contains("sensitive"))
-            assertEquals(1, host.events.count { it is Turn.End })
+            assertEquals(1, host.events.count { it is TurnEnd })
         }
     }
 
     @Test
-    fun truncatedSecondTurnPreservesCommittedHistoryAndBothUsageReports() = runBlocking<Unit> {
-        val truncated = toolResponse.copy(finish = FinishReason.Length)
-        val model = ModelScript(
-            listOf(ModelEvent.End(toolResponse)),
-            listOf(ModelEvent.ToolInputEnd(call.callId), ModelEvent.End(truncated)),
+    fun interleavedInputsHideHostedFragmentsAndDoNotChangeDispatchOrder() = runBlocking<Unit> {
+        val a = ToolCallBlock("a", "write", """{"n":1}""")
+        val b = ToolCallBlock("b", "write", "{}")
+        val remote = ToolCallBlock("remote", "write", "{}", ToolExecutor.Provider)
+        val reply = ToolResultBlock(remote.callId, "private output")
+        val script = toolsThenAnswer(
+            ModelEvent.ToolCallStart("a", "write"),
+            ModelEvent.ToolCallDelta("a", """{"n":""", a.executor),
+            ModelEvent.ToolCallStart("remote", "write", ToolExecutor.Provider),
+            ModelEvent.ToolCallStart("b", "write"),
+            ModelEvent.ToolCallDelta("remote", "private input", remote.executor),
+            ModelEvent.ToolCallDelta("b", "{}", b.executor),
+            ModelEvent.ToolCallEnd(b),
+            ModelEvent.ToolCallEnd(remote),
+            ModelEvent.ToolResult(reply),
+            ModelEvent.ToolCallDelta("a", "1}", a.executor),
+            ModelEvent.ToolCallEnd(a),
         )
+        val host = Host()
+        assertIs<ExecutionResult.Completed>(host.execute(script))
+        assertEquals(listOf(
+            TurnStart, ModelStart("test", "model"),
+            ToolInputStart("a", "write"), ToolInputDelta("a", """{"n":"""),
+            ToolInputStart("b", "write"), ToolInputDelta("b", "{}"), ToolInputEnd("b"),
+            ToolInputDelta("a", "1}"), ToolInputEnd("a"),
+            ModelEnd(ModelStatus.Completed, FinishReason.ToolCalls, Usage(1, 2)),
+        ), host.events.takeWhile { it !is InteractionRequested })
+        assertEquals(listOf("a", "b"), host.events.filterIsInstance<ToolStart>().map { it.callId })
+        assertEquals(listOf("a", "b"), host.outputs.first().toolResults.map { it.callId })
+        assertEquals(2, host.events.filterIsInstance<InteractionRequested>().map { it.interactionId }.distinct().size)
+    }
+
+    @Test
+    fun completeCallsWithoutFragmentsGetExactlyOneInputBoundaryPair() = runBlocking<Unit> {
+        val host = Host()
+        val model = toolsThenAnswer(ModelEvent.ToolCallEnd(call))
+        assertIs<ExecutionResult.Completed>(host.execute(model))
+        assertEquals(listOf(
+            TurnStart, ModelStart("test", "model"), ToolInputStart("id", "write"), ToolInputEnd("id"),
+            ModelEnd(ModelStatus.Completed, FinishReason.ToolCalls, Usage(1, 2)),
+        ), host.events.takeWhile { it !is InteractionRequested })
+        assertEquals(1, host.writes)
+    }
+
+    @Test
+    fun invalidInputInTheFoldedMessageSkipsApprovalAndExecution() = runBlocking<Unit> {
+        val model = toolsThenAnswer(
+            ModelEvent.ToolCallStart(call.callId, call.name),
+            ModelEvent.ToolCallDelta(call.callId, "{", call.executor),
+            ModelEvent.ToolCallEnd(call.copy(input = null)),
+        )
+        val host = Host()
+        assertIs<ExecutionResult.Completed>(host.execute(model))
+        assertEquals(0, host.approvals)
+        assertEquals(0, host.writes)
+        assertEquals(1, host.events.count { it is ToolInputEnd })
+        assertEquals(
+            ToolEnd(ToolStatus.Skipped, call.callId, call.name, "invalid_input"),
+            host.events.filterIsInstance<ToolEnd>().single(),
+        )
+        assertEquals(ToolResultBlock(call.callId, "invalid_input", isError = true),
+            host.outputs.first().toolResults.single())
+    }
+
+    @Test
+    fun truncatedSecondTurnPreservesCommittedHistoryAndBothUsageReports() = runBlocking<Unit> {
+        val model = eventModel(ModelRef("test", "model", "script")) { request ->
+            emit(ModelEvent.ToolCallEnd(call))
+            val finish = if (request.messages.last() is UserMessage) FinishReason.ToolCalls else FinishReason.Length
+            ModelFinish(finish, toolResponse.usage)
+        }
         val host = Host()
         val result = assertIs<ExecutionResult.Incomplete>(host.execute(model))
         assertEquals(1, result.completedTurns)
@@ -124,22 +201,35 @@ class MultiTurnTest {
         assertEquals(1, host.approvals)
         assertEquals(1, host.outputs.size)
         assertEquals(1, host.loads)
-        assertEquals(1, host.events.count { it is Tool.Requested })
-        assertEquals(Turn.ModelEnd(FinishReason.Length), host.events.filterIsInstance<Turn.ModelEnd>().last())
-        assertEquals(Turn.End(TurnStatus.Incomplete, CommitStatus.NotCommitted, Usage(1, 2)), host.events.last())
+        assertEquals(2, host.events.count { it is ToolInputEnd })
+        assertEquals(1, host.events.count { it is ToolStart })
+        assertEquals(1, host.events.count { it is ToolEnd })
+        assertEquals(ModelEnd(ModelStatus.Incomplete, FinishReason.Length, Usage(1, 2)),
+            host.events.filterIsInstance<ModelEnd>().last())
+        assertEquals(TurnEnd(TurnStatus.Incomplete, CommitStatus.NotCommitted, Usage(1, 2)), host.events.last())
     }
 
     @Test
-    fun hostedCallsAreNeverDispatchedLocally() = runBlocking<Unit> {
+    fun completeHostedCallsStayOutOfTheLocalToolStream() = runBlocking<Unit> {
         val remote = call.copy(executor = ToolExecutor.Provider)
-        val hosted = AssistantMessage(listOf(remote, ToolResultBlock("id", "remote"), TextBlock("done")))
+        val reply = ToolResultBlock(remote.callId, "remote")
+        val model = eventModel(ModelRef("test", "model", "script")) {
+            emit(ModelEvent.ToolCallEnd(remote))
+            emit(ModelEvent.ToolResult(reply))
+            emit(ModelEvent.TextStart("t"))
+            emit(ModelEvent.TextEnd("t", "done"))
+            ModelFinish(FinishReason.Stop)
+        }
         val host = Host()
-        val result = host.execute(ModelScript(listOf(ModelEvent.End(final.copy(message = hosted)))))
+        val result = host.execute(model)
         assertEquals("done", assertIs<ExecutionResult.Completed>(result).text)
         assertEquals(0, host.approvals)
         assertEquals(0, host.writes)
-        assertEquals(listOf(hosted), host.outputs.single().messages)
-        assertTrue(host.events.none { it is Tool.Requested })
+        val message = assertIs<AssistantMessage>(host.outputs.single().messages.single())
+        assertEquals(listOf(remote, reply, TextBlock("done")), message.blocks)
+        assertTrue(host.events.none {
+            it is ToolInputStart || it is ToolInputEnd || it is ToolStart || it is ToolEnd
+        })
     }
 
     @Test
@@ -159,8 +249,8 @@ class MultiTurnTest {
         assertNull(after.last().response)
         assertTrue(after.last().toolResults.isEmpty())
         assertEquals(CommitStatus.NotCommitted, after.last().commitStatus)
-        assertEquals(1, host.events.count { it == Turn.Start })
-        assertEquals(1, host.events.count { it is Turn.End })
+        assertEquals(1, host.events.count { it == TurnStart })
+        assertEquals(1, host.events.count { it is TurnEnd })
         assertEquals(1, model.requests.size)
     }
 

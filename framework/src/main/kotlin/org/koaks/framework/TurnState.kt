@@ -15,20 +15,25 @@ class TurnOutput(val message: AssistantMessage, toolResults: List<ToolResultBloc
 /** New for every candidate, including one skipped by a before hook. */
 internal class TurnState(val historySize: Int) {
     private val context = mutableListOf<String>()
+    private val injections = mutableListOf<ContextInjected>()
     private val tools = linkedMapOf<String, BoundTool>()
     private var historyStart = 0
+    private var trimReason: String? = null
     lateinit var candidate: ModelRequest
     var response: ModelResponse? = null
     var commitStatus = CommitStatus.NotCommitted
     var tool: ToolAttempt? = null
     val executed = mutableListOf<String>()
     var unknownCallId: String? = null
-    val invalidInputs = mutableSetOf<String>()
     val results = mutableListOf<ToolResultBlock>()
 
-    fun addContext(text: String) {
+    fun addContext(parts: List<String>, source: String, estimatedTokens: Long?) {
         check(!::candidate.isInitialized)
-        if (text.isNotBlank()) context += text
+        require(source.isNotBlank())
+        require(estimatedTokens == null || estimatedTokens >= 0)
+        val start = context.size
+        parts.filterTo(context) { it.isNotBlank() }
+        if (context.size > start) injections += ContextInjected(source, context.size - start, estimatedTokens)
     }
 
     fun bind(tool: BoundTool) {
@@ -37,10 +42,19 @@ internal class TurnState(val historySize: Int) {
         require(tools.putIfAbsent(name, tool) == null) { "Duplicate tool: $name" }
     }
 
-    fun dropHistory(count: Int) {
+    fun dropHistory(count: Int, reason: String?) {
         check(!::candidate.isInitialized)
         require(count in 0..historySize)
-        historyStart = maxOf(historyStart, count)
+        if (count > historyStart) {
+            historyStart = count
+            trimReason = reason
+        }
+    }
+
+    /** Effective context metadata, available once the candidate request has been assembled. */
+    fun contextEvents(): List<EventPayload> {
+        if (historyStart == 0) return injections
+        return injections + ContextTrimmed(historyStart, candidate.messages.size, trimReason)
     }
 
     fun assemble(messages: List<Message>) {

@@ -17,15 +17,36 @@ class ModelFinish(
     val continuation: ModelContinuation? = null,
 )
 
-/** Emit content sequentially in the collecting coroutine. The factory owns the terminal event. */
-fun interface ModelEventSink {
-    suspend fun emit(content: ModelEvent.Content)
+/** Accepts provider-neutral content in order. Each collection owns its [ResponseFold]. */
+class ModelEventSink internal constructor(
+    private val fold: ResponseFold,
+    private val publish: suspend (ModelEvent.Content) -> Unit,
+) {
+    suspend fun emit(content: ModelEvent.Content) {
+        fold.accept(content)?.let { start -> publish(start) }
+        publish(content)
+    }
+
+    /** Close a text block using the provider's final value or the accumulated deltas. */
+    suspend fun endText(blockId: String, text: String? = null): String {
+        val value = text ?: fold.accumulatedText(blockId, reasoning = false)
+        emit(ModelEvent.TextEnd(blockId, value))
+        return value
+    }
+
+    /** Close a public reasoning summary using the same rules as [endText]. */
+    suspend fun endReasoning(blockId: String, text: String? = null): String {
+        val value = text ?: fold.accumulatedText(blockId, reasoning = true)
+        emit(ModelEvent.ReasoningEnd(blockId, value))
+        return value
+    }
 }
 
 /**
  * Adapt an SDK or protocol decoder to [Model]. Each collection calls [produce] once with a new
  * sink. Return only when the protocol has confirmed completion. Throw on broken transport or EOF
  * without a finish signal. Cancellation and consumer exceptions must escape [produce] unchanged.
+ * For calls without fragments, emit only [ModelEvent.ToolCallEnd]. The stream adds [ModelEvent.ToolCallStart].
  */
 fun eventModel(
     ref: ModelRef,
@@ -35,10 +56,7 @@ fun eventModel(
 
     override fun stream(request: ModelRequest) = flow {
         val fold = ResponseFold()
-        val sink = ModelEventSink { event ->
-            fold.accept(event)
-            emit(event)
-        }
+        val sink = ModelEventSink(fold) { emit(it) }
         val finish = sink.produce(request)
         emit(ModelEvent.End(fold.complete(finish)))
     }

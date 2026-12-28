@@ -45,28 +45,23 @@ internal abstract class Decoder<F : Any>(
 
     protected suspend fun tool(id: String, name: String, executor: ToolExecutor = ToolExecutor.Local): ToolStream {
         expect(id.isNotBlank() && name.isNotBlank(), "Incomplete tool identity")
-        sink.emit(ModelEvent.ToolInputStart(id, name))
+        sink.emit(ModelEvent.ToolCallStart(id, name, executor))
         return ToolStream(id, name, executor, sink)
     }
 }
 
-/** Track deltas just long enough to supply a full end value when the wire protocol omits it. */
+/** Translate protocol updates to model events. The response fold owns the text buffer. */
 internal class TextStream(
     private val id: String,
     private val reasoning: Boolean,
     private val sink: ModelEventSink,
 ) {
-    private val buffer = StringBuilder()
-
     suspend fun append(fragment: String) {
-        buffer.append(fragment)
         sink.emit(if (reasoning) ModelEvent.ReasoningDelta(id, fragment) else ModelEvent.TextDelta(id, fragment))
     }
 
-    suspend fun end(full: String? = null) {
-        val value = full ?: buffer.toString()
-        sink.emit(if (reasoning) ModelEvent.ReasoningEnd(id, value) else ModelEvent.TextEnd(id, value))
-    }
+    suspend fun end(full: String? = null): String =
+        if (reasoning) sink.endReasoning(id, full) else sink.endText(id, full)
 }
 
 internal class ToolStream(
@@ -80,19 +75,15 @@ internal class ToolStream(
 
     suspend fun append(fragment: String) {
         fragments.append(fragment)
-        sink.emit(ModelEvent.ToolInputDelta(id, fragment))
+        sink.emit(ModelEvent.ToolCallDelta(id, fragment, executor))
     }
 
     suspend fun end(full: String? = null): JsonObject? {
         val input = full ?: fragments.toString()
         val parsed = parseObject(input)
-        sink.emit(ModelEvent.ToolInputEnd(id))
-        if (parsed == null) {
-            expect(executor == ToolExecutor.Local, "Malformed hosted tool input")
-            sink.emit(ModelEvent.ToolInputError(id, name))
-        } else {
-            sink.emit(ModelEvent.ToolCall(ToolCallBlock(id, name, input, executor)))
-        }
+        expect(parsed != null || executor == ToolExecutor.Local, "Malformed hosted tool input")
+        val call = ToolCallBlock(id, name, if (parsed == null) null else input, executor)
+        sink.emit(ModelEvent.ToolCallEnd(call))
         return parsed
     }
 }

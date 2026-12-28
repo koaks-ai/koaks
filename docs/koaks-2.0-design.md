@@ -246,7 +246,7 @@ flowchart TD
 | --- | --- | --- |
 | `history` | `onExecution.before` 放行后读取一次，把历史放在本次输入之前 | 按 `SessionKey` 加载已提交的消息并记住版本。无会话时返回空历史 |
 | `commit` | 将轮次编号和 `TurnOutput` 一起提交。成功后更新工作副本和 `completedTurns`，再执行 `onTurn.after` | 组装 `CommittedTurn`，按预期版本原子追加，返回提交状态。无会话时返回 `NotRequired` |
-| `emit` | 按执行顺序发送本轮允许公开的事件载荷和轮次编号 | 补上本次执行的 `source` 和递增的 `seq`，按观察范围交付。Runtime 另行发出 `Execution.Start` 和 `Execution.End` |
+| `emit` | 按执行顺序发送事件载荷和可空的轮次编号。执行级事件的轮次为 `null` | 补上本次执行的 `source` 和递增的 `seq`，按观察范围交付。Runtime 另行发出 `ExecutionStart` 和 `ExecutionEnd` |
 
 单独测试 Framework 时，可以在测试中实现这三个回调，无需创建 `AgentRuntime`。首版保留函数参数。未来若需要将它们合并为 `ExecutionHost`，由 Framework 定义接口、Runtime 提供实现，普通 DSL 调用者无需接触它。
 
@@ -254,7 +254,7 @@ flowchart TD
 
 ### JVM 构建与资源管理
 
-四个模块都使用 Gradle 的 `kotlin("jvm")` 插件。源码放在 `src/main/kotlin`，测试放在 `src/test/kotlin`。构建、持续集成和发布只面向 JVM。
+四个库模块和[示例应用](../examples/src/main/kotlin/examples)都使用 Gradle 的 `kotlin("jvm")` 插件。`examples` 只直接依赖 `agent`，参与构建和测试，不发布到 Maven Central。源码放在 `src/main/kotlin`，测试放在 `src/test/kotlin`。构建、持续集成和发布只面向 JVM。
 
 框架使用协程、Flow 和 Kotlin 序列化。各模块可按职责直接使用 JVM 生态的库和 JDK API。模型适配器可使用 JVM HTTP 客户端，文件型 Skill 可使用 `java.nio.file`，数据库适配器可使用 JDBC。无需为未来的平台差异预建抽象层。
 
@@ -270,7 +270,8 @@ flowchart TD
 | --- | --- | --- |
 | Agent | 只读配置、模型引用、指令模板、工具定义、冻结的 Hook 注册表 | 可在应用启动时创建，供多个协程共享 |
 | Execution | `AgentContext<C>`、本次输入、插件临时变量、审批等待项 | 每次执行新建，完成、失败或取消时释放 |
-| Turn | 当前请求、冻结的工具绑定、模型分片、待执行调用和结果 | 一次模型调用及其要求的全部本地工具处理结束后释放 |
+| 模型调用 | `ai-api` 的协议解码状态、内容块顺序和工具参数流边界 | 每次收集模型流时创建，流结束后释放 |
+| Turn | 当前请求、冻结的工具绑定、待执行调用和结果 | 一次模型调用及其要求的全部本地工具处理结束后释放 |
 | 根会话 | 已提交的交互、协议续接数据、显式声明的插件持久状态、版本号 | 由应用指定 `sessionId`，可跨请求复用。跨进程恢复需要持久化存储 |
 | 临时子会话 | 子 Agent 自己的已提交轮次、协议续接数据、会话级插件状态和版本号 | 首次委托时创建，同一根执行内可连续追问，根执行退出时释放 |
 
@@ -309,40 +310,41 @@ Runtime 创建 `ExecutionRef` 并传给 Loop。指定会话时，Runtime 在进�
 构建 Agent，校验并冻结配置 → onAgent.created              每个实例一次
 
 每次收集 stream（包括 run 内部的收集）
-  Runtime 发出 Execution.Start → 检查会话占用
-  Loop 执行 onExecution.before → 调用 history() → 合并历史和输入，解析一次动态指令
+  Runtime 发出 ExecutionStart → 检查会话占用
+  Loop 执行 onExecution.before → 调用 history() → 合并历史和输入
   循环
     进入候选轮次             清空上一轮的请求引用，从当前 messages 重新组装
-    onTurn.before           检查轮数上限，组装上下文、Skill 和工具
+    onTurn.before           检查轮数上限，组装上下文和工具，首次使用时解析动态指令
     冻结工具绑定，生成候选模型请求
-    onModel.before          检查请求预算，放行后冻结请求并发出 Turn.Start
-      消费模型流，转发可见增量，验证唯一终态并记录用量
-    onModel.after           已取得有效模型终态时，向调用者发出 Turn.ModelEnd
+    onModel.before          检查请求预算，放行后冻结请求并发出 TurnStart
+      ContextInjected / ContextTrimmed → ModelStart
+      消费模型流，转发可见内容和本地工具参数分片 ToolInputDelta，验证唯一终态并记录用量
+    onModel.after           通过 ModelEnd 报告本次生成的状态、结束原因和用量
     仅对要求本地工具的成功响应，先校验整批调用 ID，再逐个处理
-      Tool.Requested        只公开本次工具请求的标识和名称
-      定位本轮工具，解析并校验完整参数
-      onTool.before         汇总权限判定，必要时等待一次确认
-        获准后执行工具，拒绝时生成对应的拒绝结果
+      定位本轮工具，解析并校验完整参数。无效时直接发出 ToolEnd(Skipped)
+      onTool.before         汇总权限判定，必要时通过 InteractionRequested / InteractionResolved 报告审批
+        获准后发出 ToolStart、可选的 ToolProgress 和 ToolEnd
+        拒绝时生成配对的错误结果并报告 ToolEnd(Skipped)
       onTool.after          记录本次调用的结果
     调用 commit             提交本轮响应、配对结果与插件状态变更
-    onTurn.after → Turn.End 报告工具结果、用量与提交状态
+    onTurn.after → TurnEnd 报告工具结果、用量与提交状态
     没有本地工具请求则返回最终回答，否则带着结果进入下一轮
-  onExecution.after → 释放会话占用 → Execution.End(result)
+  onExecution.after → 释放会话占用 → ExecutionEnd(result)
 
 关闭 Agent，释放自有资源 → onAgent.closed                 每个实例一次
 ```
 
 ### Turn 边界
 
-- **模型请求通过检查后才发出 `Turn.Start`**。`onTurn.before` 先准备候选轮次，`onModel.before` 再检查组装后的实际请求。任一处决定停止时，没有模型 I/O，也不产生空的 `Turn.Start / End` 事件。已进入的 Hook 以 `Skipped` 结束。
-- **模型完成**只代表一次生成已结束。`onModel.after` 每次逻辑调用执行一次，与流中有多少 Delta 无关。将来若引入传输重试，仍属于同一个逻辑调用，不会重新组装请求或多计一轮。
+- **模型请求通过检查后才发出 `TurnStart`**。`onTurn.before` 先准备候选轮次，`onModel.before` 再检查组装后的实际请求。任一处决定停止时，没有模型 I/O，也不产生空的 `TurnStart / TurnEnd` 事件。已进入的 Hook 以 `Skipped` 结束。
+- **模型完成**只代表一次生成已结束。`onModel.after` 每次逻辑调用执行一次，与流中有多少增量事件无关。将来若引入传输重试，仍属于同一个逻辑调用，不会重新组装请求或多计一轮。
 - **工具处理**按模型输出顺序串行执行。先确认整批调用 ID 完整且唯一。未知工具或参数错误生成可配对的错误结果，跳过该次工具 Hook。服务商已经执行的工具不会再由本地派发。
 - **本轮完成**要求响应、所有本地工具结果和插件状态一起提交。无会话时只更新本次运行的工作副本。提交成功后递增 `completedTurns`，再执行 `onTurn.after`。审批等待和工具调用都不额外增加轮数。
-- **异常退出**时只结束已进入的阶段。模型截断、协议错误、写操作结果未知或提交失败都会结束本轮和 Execution。仍可接收事件时，已开始的 Turn 有且仅有一个 `Turn.End`。保留先前各轮已提交的消息，当前操作的实际副作用单独报告。`onTurn.after` 的 `commitStatus` 区分无需持久化、未提交、提交成功、版本冲突、提交失败和结果未知。
+- **异常退出**时只结束已进入的阶段。模型截断、协议错误、写操作结果未知或提交失败都会结束本轮和 Execution。仍可接收事件时，已开始的 Turn 有且仅有一个 `TurnEnd`。保留先前各轮已提交的消息，当前操作的实际副作用单独报告。`onTurn.after` 的 `commitStatus` 区分无需持久化、未提交、提交成功、版本冲突、提交失败和结果未知。
 
 ### 示例时序
 
-下图展示保存草稿的运行过程。权限插件等待应用的审批结果，Loop 只会在获准时调用工具。无论同意还是拒绝，下一次模型请求都能看到与 `c1` 配对的结果。
+下图展示保存草稿的运行过程。权限插件标记是否需要审批，Loop 等待应用返回决定并在获准后调用工具。无论同意还是拒绝，下一次模型请求都能看到与 `c1` 配对的结果。
 
 ```mermaid
 sequenceDiagram
@@ -353,50 +355,58 @@ sequenceDiagram
     participant P as 权限插件
     participant T as 草稿工具
     App->>RT: 收集 editor.stream(input, user, chatId)
-    RT-->>App: Execution.Start
+    RT-->>App: ExecutionStart
     RT->>RT: 占用会话
     RT->>L: execute，传入 history、commit、emit
     L->>L: onExecution.before
     L->>RT: history()
     RT-->>L: 返回历史，Runtime 记住版本 v7
+    L-->>RT: TurnStart → 上下文事件 → ModelStart
     L->>M: 第 1 轮，发送模型请求
-    M-->>L: ToolInputEnd(c1)
-    M-->>L: ToolCall(c1)
+    M-->>L: ModelEvent.ToolCallStart / ToolCallDelta / ToolCallEnd(call)
+    L-->>RT: ToolInputStart / ToolInputDelta / ToolInputEnd (c1)
     M-->>L: ModelEvent.End · ToolCalls
     Note over L,M: onModel.after
-    L-->>RT: Turn.ModelEnd → Tool.Requested(c1)
+    L-->>RT: ModelEnd(Completed, ToolCalls)
     RT-->>App: 转发事件
     L->>P: onTool.before 检查已校验的 c1
-    P->>App: 请求确认保存
-    App-->>P: 返回决定
-    P-->>L: 权限判定
+    P-->>L: 需要审批
+    L-->>RT: InteractionRequested(i1, c1, save_draft)
+    L->>App: permissions.handler(request)
+    App-->>L: 返回决定
+    L-->>RT: InteractionResolved(i1, c1, Answered)
     alt 同意
+        L-->>RT: ToolStart(c1, save_draft)
         L->>T: save_draft(c1)
         T-->>L: 已保存
+        L-->>RT: ToolEnd(Success, c1, save_draft)
     else 拒绝
         L->>L: 生成拒绝结果，工具执行零次
+        L-->>RT: ToolEnd(Skipped, c1, save_draft, approval_denied)
     end
     Note over L,T: onTool.after
     L->>RT: 提交第 1 轮，含 c1 和结果
     RT-->>L: v8
     L->>L: onTurn.after
+    L-->>RT: TurnEnd → TurnStart → 上下文事件 → ModelStart
     L->>M: 第 2 轮，附带 c1 的结果
-    M-->>L: Text.Delta
+    M-->>L: ModelEvent.TextDelta
     L-->>RT: 转发文本增量
-    RT-->>App: Text.Delta
+    RT-->>App: TextDelta
     M-->>L: ModelEvent.End · Stop
-    L-->>RT: Turn.ModelEnd
+    L-->>RT: ModelEnd(Completed, Stop)
     RT-->>App: 转发事件
     L->>RT: 提交第 2 轮，含最终回答
     RT-->>L: v9
     L->>L: onTurn.after
+    L-->>RT: TurnEnd
     L->>L: onExecution.after
     L-->>RT: ExecutionResult
     RT->>RT: 释放会话占用
-    RT-->>App: Execution.End(result)
+    RT-->>App: ExecutionEnd(result)
 ```
 
-如果第一轮参数已经收齐，随后模型报告输出达到上限，`onModel.after` 看到 `finish = Length`，`onTurn.after` 记录本轮未提交，Execution 以 `Incomplete` 结束。不会发出 `Tool.Requested`，权限插件和草稿工具都不会被调用。
+第一轮参数收齐后，模型仍可能报告输出达到上限。此时接收者已经看到 `ToolInputEnd`，随后收到 `ModelEnd(Incomplete, Length)`。权限插件和草稿工具都不会被调用。本轮未提交，Execution 以 `Incomplete` 结束。
 
 ## 模型协议
 
@@ -412,6 +422,12 @@ data class ModelRef(val provider: String, val id: String, val protocol: String)
 interface Model {
     val ref: ModelRef
     fun stream(request: ModelRequest): Flow<ModelEvent>
+
+    // 接口提供默认实现，此处只列签名。
+    suspend fun generate(
+        request: ModelRequest,
+        onContent: suspend (ModelEvent.Content) -> Unit = {},
+    ): ModelResponse
 }
 
 data class ModelRequest(
@@ -432,53 +448,33 @@ data class ModelResponse(
     val usage: Usage? = null,
     val rawFinish: String? = null
 )
-
-sealed interface ModelEvent {
-    sealed interface Content : ModelEvent
-
-    data class TextStart(val blockId: String) : Content
-    data class TextDelta(val blockId: String, val text: String) : Content
-    data class TextEnd(val blockId: String, val text: String) : Content
-
-    data class ImageStart(val blockId: String) : Content
-    data class ImagePreview(val blockId: String, val index: Int, val image: ImageBlock) : Content
-    data class ImageEnd(val blockId: String, val image: ImageBlock) : Content
-
-    data class ReasoningStart(val blockId: String) : Content
-    data class ReasoningDelta(val blockId: String, val text: String) : Content
-    data class ReasoningEnd(val blockId: String, val text: String) : Content
-
-    data class ToolInputStart(val callId: String, val name: String) : Content
-    data class ToolInputDelta(val callId: String, val fragment: String) : Content
-    data class ToolInputEnd(val callId: String) : Content
-    data class ToolInputError(val callId: String, val name: String) : Content
-    data class ToolCall(val call: ToolCallBlock) : Content
-    data class ToolResult(val result: ToolResultBlock) : Content
-
-    data class End(val response: ModelResponse) : ModelEvent
-}
 ```
 
-`Model.generate` 通过扩展函数消费同一条流。Loop 在回调里处理内容，等函数返回后才根据完整响应做决定。只需要结果时省略回调即可。直接取文本时使用响应的 `message.text`，它只拼接这条助理消息的可见文本块。
+[ModelEvent.kt](../ai-api/src/main/kotlin/org/koaks/ai/ModelEvent.kt) 只定义模型事件。所有具体类型直接声明在 `ModelEvent` 下，采用 `ModelEvent.TextStart`、`ModelEvent.ToolCallDelta` 这样的扁平名称。`ModelEvent.Content` 是内容事件的公共接口，供适配器发送内容和 `generate` 回调使用。`ModelEvent.TextEnd` 只结束一个文本块，整次生成以唯一的 `ModelEvent.End(response)` 结束。
+
+```text
+ModelEvent.Content
+    TextStart       TextDelta       TextEnd
+    ReasoningStart  ReasoningDelta  ReasoningEnd
+    ImageStart      ImagePreview    ImageEnd
+    ToolCallStart   ToolCallDelta   ToolCallEnd
+    ToolResult      服务商已执行的工具结果
+
+ModelEvent.End      完整响应和用量
+```
+
+[`generate`](../ai-api/src/main/kotlin/org/koaks/ai/Model.kt) 是 `Model` 接口的默认方法，适配器只需提供 `ref` 和 `stream`。它收集一次 `stream(request)`，把内容交给 `onContent`，读完整条流后原样返回 `ModelEvent.End.response`。消息只在流中组装一次。终态缺失、重复或后面仍有事件时抛出 `ModelProtocolException`。传输异常、收集器异常和取消原样传播。先收集 `stream` 再调用 `generate` 会产生两次请求。
 
 ```kotlin
-suspend fun Model.generate(
-    request: ModelRequest,
-    onContent: suspend (ModelEvent.Content) -> Unit = {}
-): ModelResponse {
-    var terminal: ModelResponse? = null
-    stream(request).collect { event ->
-        check(terminal == null) { "Unexpected event after model end" }
-        when (event) {
-            is ModelEvent.Content -> onContent(event)
-            is ModelEvent.End -> terminal = event.response
-        }
+val response = llm.generate(request) { event ->
+    when (event) {
+        is ModelEvent.TextDelta -> appendText(event.blockId, event.text)
+        is ModelEvent.TextEnd -> replaceText(event.blockId, event.text)
+        is ModelEvent.ToolCallEnd -> showCall(event.call.callId, event.call.name)
+        else -> Unit
     }
-    return checkNotNull(terminal) { "Missing model end" }
 }
 ```
-
-这里用 Kotlin 的断言演示终态约束。[实际实现](../ai-api/src/main/kotlin/org/koaks/ai/ModelEvent.kt) 对缺失终态和终态后继续发送事件抛出 `ModelProtocolException`。传输异常、收集器异常和外部取消继续传播。先收集 `stream` 再调用 `generate` 会产生两次请求。
 
 ### 思考强度
 
@@ -504,12 +500,20 @@ Responses 使用服务端 `video_read` 处理已上传的视频，按 `call_id` 
 val echo = eventModel(ModelRef("local", "echo", "test")) { request ->
     val text = (request.messages.last() as UserMessage).text
     emit(ModelEvent.TextStart("t"))
-    emit(ModelEvent.TextEnd("t", text))
+    emit(ModelEvent.TextDelta("t", text))
+    endText("t")
     ModelFinish(FinishReason.Stop)
 }
 ```
 
-也可以直接实现 `Model.stream`，由实现方提供完整响应。两种入口都由 `generate` 收集一次，工具审批、执行和提交始终由同一个 Loop 决定。
+**新增模型统一走 `eventModel`。** 内置适配器通过 [ProviderClient](../ai-api/src/main/kotlin/org/koaks/ai/providers/ProviderClient.kt) 接入。文本或公开推理摘要只有分片时，调用 `endText(id)` 或 `endReasoning(id)`。服务商提供最终全文时，将它作为第二个参数传入，空字符串也会覆盖先前的增量。这两个方法发出带全文的块结束事件，并返回同一份文本，便于 Messages 协议保存回放数据。
+
+[ToolStream](../ai-api/src/main/kotlin/org/koaks/ai/providers/protocol/Protocol.kt) 处理工具参数的协议差异，确认调用时解析一次完整 JSON 对象。适配器按服务商返回的内容选择发送方式。
+
+- 服务商逐段返回参数时，先发送 `ModelEvent.ToolCallStart`，每个 `ModelEvent.ToolCallDelta(callId, fragment, executor)` 沿用同一执行方，最后发送 `ModelEvent.ToolCallEnd(call)`。
+- 服务商仅提供完整调用时，直接发送 `ModelEvent.ToolCallEnd(call)`。`eventModel` 在它之前补一条 `ModelEvent.ToolCallStart`，不合成参数分片。
+
+给模型包装日志或追踪时，实现 `Model` 并转发 `ref`、包装 `stream` 即可。Kotlin 的 `Model by delegate` 也会转发 `generate`，从而绕过包装后的 `stream`。参见[示例中的 trace](../examples/src/main/kotlin/examples/AgentEvents.kt)。
 
 ### 服务商和协议分开
 
@@ -536,31 +540,39 @@ OpenCode 用 [Model](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/
 
 OpenCode 在 [StreamEvent](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/schema/events.ts#L161-L324) 中把文本、推理、参数分片、完整工具调用和结束信号分开。[ResponseFold](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/schema/events.ts#L400-L574) 负责把这些事件组装为有序的助理消息。[stream](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/text.ts#L183-L199) 在结束时给出最终消息，[generate](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/ai/src/route/client.ts#L449-L462) 也使用同一套组装规则。
 
-Koaks 在 `ai-api` 内部为每次请求创建一个 `ResponseFold`。协议解码器只处理各自的帧格式与标识映射。它把内容事件和原生结束信息交给累积器，累积器生成唯一的终态。Loop、Hook 和 Runtime 都不重新拼接模型回答。
+Pi 的 [AssistantMessageEvent](https://github.com/earendil-works/pi/blob/v1.12.0/packages/ai/src/types.ts#L844-L876) 同样区分块增量和整次响应，`toolcall_end` 带回完整调用。
+
+Koaks 使用 `ModelEvent.Content` 表达标准化的流式内容事件，对应 OpenCode 的 `StreamEvent` 中的内容部分。协议解码器把服务商的帧转为这些事件，最后返回 `ModelFinish`，其中包含停止原因、用量与私有续接数据。
 
 ```text
-ModelRequest → 协议编码 → 传输 → 协议解码
-                                  ↓
-                        统一内容事件与结束信息
-                                  ↓
-                         ResponseFold（每次调用独立）
-                                  ↓
-           Model.stream → 内容事件 … → ModelEvent.End(response)
+Provider Stream
+    ↓ 协议解码器
+ModelEvent.Content
+    ↓ 每次收集独立处理
+ResponseFold
+    ├── 按 blockId 累积文本和公开推理摘要
+    ├── 按 callId 收集工具调用和服务商工具结果
+    ├── 保留已确认的图片
+    └── 按首次出现的顺序组装 AssistantMessage
+            ↓ 结合 ModelFinish
+        ModelEvent.End(response)
 ```
 
 | `ModelEvent` 类型 | 语义 |
 | --- | --- |
-| `TextStart / TextDelta / TextEnd` | 同一个 `blockId` 属于一个文本块。结束帧若有完整值，替换已累计内容 |
-| `ImageStart / ImagePreview / ImageEnd` | 开始时预留位置，预览只供实时显示。Responses 确认整次生成成功后交付一次成图 |
-| `ReasoningStart / ReasoningDelta / ReasoningEnd` | 单独维护可见推理块，保留摘要等类型，允许没有可见推理事件 |
-| `ToolInputStart / ToolInputDelta / ToolInputEnd` | 以 `callId` 关联原始参数片段。片段可为不完整 JSON，结束仅表示输入流关闭 |
-| `ToolCall / ToolInputError` | 前者携带工具名、完整参数和执行方。后者表示已有调用标识但参数无法解析。无需分片的协议可以直接给出完整调用 |
-| `ToolResult` | 来自服务商已执行的工具，保留原调用关联。Koaks 本地执行结果由 Loop 生成 |
-| `End(response)` | 单次模型调用的唯一终态，携带完整助理消息、停止原因和可用的用量 |
+| `TextStart / TextDelta / TextEnd` | 按 `blockId` 追加增量。`TextEnd.text` 是校正后的全文，不能重复追加 |
+| `ReasoningStart / ReasoningDelta / ReasoningEnd` | 仅携带可展示的推理摘要，可以完全省略这一组 |
+| `ImageStart / ImagePreview / ImageEnd` | 开始时预留位置，按预览序号更新，只有成图进入最终消息 |
+| `ToolCallStart / ToolCallDelta` | `ToolCallStart` 标记 `callId`、`name` 和 `executor`。每个 `ToolCallDelta` 都携带 `callId`、`fragment` 和 `executor`，其中分片可以是尚未闭合的 JSON |
+| `ToolCallEnd(call)` | 携带完整 `ToolCallBlock`。`ResponseFold` 根据同一调用是否已有开始事件，决定是否补齐 `ToolCallStart`。无法解析的本地调用保留 ID，并令 `call.input = null` |
+| `ToolResult(result)` | 服务商已执行的工具结果，必须与已完成的服务商调用配对 |
+| `End(response)` | 单次生成的唯一终态，包含完整助理消息、停止原因和用量 |
 
-`Message` 按角色组织有序内容块。一次助理输出允许文本、推理、拒答、工具调用及服务商工具结果交错。按首次出现的位置固定块顺序，后续分片按 ID 更新原位置。服务商只给出完整内容时，适配器可以直接生成 Start 和带全文的 End，不必伪造逐字增量。相同的最终文本不得重复追加。
+[ResponseFold](../ai-api/src/main/kotlin/org/koaks/ai/ResponseFold.kt) 在块首次出现时固定位置。即使两个工具的参数交错且逆序结束，最终消息仍保留首次出现的调用顺序。可展示的文本和推理摘要只在这里累积。协议层保留原生帧索引、工具参数解析和签名等协议专有状态。模型因长度限制结束时，尚未关闭的文本块保留已收到的内容。
 
-`ToolCallBlock` 包含 `callId`、名称、完整输入和执行方（本地或提供方）。`ToolResultBlock` 通过同一 `callId` 配对。执行方来自可信的协议映射。模型提供的参数不能覆盖该字段。`ToolInputEnd` 只结束分片，解码器另行给出 `ToolCall` 或 `ToolInputError`。解码器把调用按顺序放入最终助理消息，输入为 JSON 字符串，无法解析时保留调用 ID 并将输入设为 `null`。Loop 只从最终消息派发工具。
+每个内容事件经过校验和边界补全后立即交给 `stream` 的收集器。Agent 通过 `generate` 的 `onContent` 回调把这些事件逐条映射为公开载荷，运行时分配序号并交付。最终响应由同一次收集返回给 `AgentLoop`。
+
+**工具参数与执行决策分开。** `ResponseFold` 在交付分片前检查调用是否仍然开放、执行方是否一致，结束时再核对名称与执行方。`ToolCallEnd.call` 直接进入最终助理消息。模型流正常结束并校验整批调用 ID 后，`ToolDispatcher` 根据这条消息校验本轮绑定、参数和权限。`input = null` 产生 `invalid_input`，跳过审批和执行。截断、断流和重复终态都不会触发工具执行。
 
 `AssistantMessage` 连同必要的协议续接数据一起保留，下一轮可直接作为历史消息。签名、加密内容和原生引用归属于对应的协议和消息，不能进入公开事件或普通日志。改写历史或切换协议后，丢弃已失效的可选引用。若缺失协议要求的必要数据，明确报告不支持。
 
@@ -604,10 +616,29 @@ Koaks 保留这个分层，按服务端请求交付事件。一次 Execution 可
 | 层次 | 谁产生、谁使用 | 传递的内容 |
 | --- | --- | --- |
 | `ModelEvent` | `ai-api` → Loop 或直接调用模型的程序 | 一次生成的原始参数片段、内容块、完整调用和最终响应 |
-| `AgentEvent` | Framework 与 Runtime → 本次执行的事件接收者 | 可见文本、公开推理、工具意图、审批、工具执行、每轮及整次运行的结果 |
+| `AgentEvent` | Framework 与 Runtime → 本次执行的事件接收者 | 模型与上下文、可见内容、本地工具参数增量、审批和执行结果、进度和自定义事件 |
 | `CommittedTurn` | Runtime → SessionStore | 可供下次请求恢复的完整消息、配对结果和必要的私有续接数据 |
 
-Loop 收到 `ModelEvent.End` 后决定是否执行工具或结束运行。只有本轮工具处理和提交都有结论后，消费者才收到 `Turn.End`。公开的 `Text.End` 可以修正一段文字，不能据此判定保存成功。
+Loop 收到 `ModelEvent.End` 后决定是否执行工具或结束运行。只有本轮工具处理和提交都有结论后，消费者才收到 `TurnEnd`。公开的 `TextEnd` 可以修正一段文字，不能据此判定保存成功。
+
+### 事件定义、转换和交付
+
+| 位置 | 负责的行为 |
+| --- | --- |
+| [ModelEvent.kt](../ai-api/src/main/kotlin/org/koaks/ai/ModelEvent.kt) 与 [AgentEvent.kt](../framework/src/main/kotlin/org/koaks/framework/AgentEvent.kt) | 只声明事件类型和载荷字段 |
+| [eventModel](../ai-api/src/main/kotlin/org/koaks/ai/EventModel.kt) 与 [ResponseFold](../ai-api/src/main/kotlin/org/koaks/ai/ResponseFold.kt) | 每次收集独立管理模型流状态，校验调用身份，补齐缺失的起始事件，组装最终消息 |
+| [ModelEventMapper.kt](../framework/src/main/kotlin/org/koaks/framework/ModelEventMapper.kt) | `toAgentPayload()` 只读取当前事件，返回一个公开载荷或 `null`。`endEvent()` 只映射模型响应的状态、原因和用量。两个函数均无状态 |
+| [AgentEventEmitter](../framework/src/main/kotlin/org/koaks/framework/AgentEventEmitter.kt) | 校验应用上报的进度和事件名，按序向 Runtime 发送载荷，保留收集器异常。Hook 和工具只拿到受限的 `ExecutionEvents` |
+| [AgentLoop](../framework/src/main/kotlin/org/koaks/framework/AgentLoop.kt) 与 [ToolDispatcher](../framework/src/main/kotlin/org/koaks/framework/ToolDispatcher.kt) | 根据完整响应、轮次状态和权限决定是否执行工具、提交本轮或结束执行 |
+| [AgentRuntime](../runtime/src/main/kotlin/org/koaks/runtime/AgentRuntime.kt) | 提供执行身份和递增序号，管理会话占用，发送执行的开始与结束 |
+
+[天气示例](../examples/src/main/kotlin/examples/QuickStart.kt) 通过一次 `stream` 收集打印本次执行的全部 Agent 事件。[打印器](../examples/src/main/kotlin/examples/AgentEventPrinter.kt) 按序号实时输出，保留每条增量，并在轮次边界分隔。
+
+[库存示例](../examples/src/main/kotlin/examples/AgentEvents.kt) 的离线模式覆盖全部 27 类 Agent 事件，包含一次模拟审批。加上 `--show-model` 后，带 `↳` 的行来自模型，带序号的行来自 Agent。`ToolCallEnd` 对应 `ToolInputEnd`，随后 `ModelEvent.End` 对应 `ModelEnd`。审批依次发出 `InteractionRequested` 和 `InteractionResolved`，工具获准执行时才出现 `ToolStart`。
+
+```sh
+./gradlew -q :examples:runAgentEvents --args="--scripted --show-model"
+```
 
 ### 调用者只匹配一个载荷
 
@@ -622,96 +653,93 @@ data class AgentEvent(
 )
 
 sealed interface EventPayload
-
-object Text {
-    data class Start(val blockId: String) : EventPayload
-    data class Delta(val blockId: String, val text: String) : EventPayload
-    data class End(val blockId: String, val text: String) : EventPayload
-}
-
-object Image {
-    data class Start(val blockId: String) : EventPayload
-    data class Preview(val blockId: String, val index: Int, val image: ImageBlock) : EventPayload
-    data class End(val blockId: String, val image: ImageBlock) : EventPayload
-}
-
-object Reasoning {
-    data class Start(val blockId: String) : EventPayload
-    data class Delta(val blockId: String, val text: String) : EventPayload
-    data class End(val blockId: String, val text: String) : EventPayload
-}
-
-object Tool {
-    data class Requested(val callId: String, val name: String) : EventPayload
-    data class Invalid(val callId: String, val reason: String) : EventPayload
-    data class Denied(val callId: String, val reason: String) : EventPayload
-    data class Start(val callId: String) : EventPayload
-    data class Progress(val callId: String, val summary: String) : EventPayload
-    data class End(val callId: String, val status: ToolStatus) : EventPayload
-}
-
-object Approval {
-    data class Requested(val callId: String, val name: String) : EventPayload
-}
-
-object Turn {
-    data object Start : EventPayload
-    data class ModelEnd(val reason: FinishReason) : EventPayload
-    data class End(val status: TurnStatus, val commitStatus: CommitStatus, val usage: Usage?) : EventPayload
-}
-
-object Execution {
-    data object Start : EventPayload
-    data class End(val result: ExecutionResult) : EventPayload
-}
 ```
 
-每个 Execution 有独立的事件发送者。`seq` 从 1 开始递增，`(source.executionId, seq)` 唯一标识一条事件。`TREE` 保留各自的编号，跨执行按 Flow 接收顺序展示，不能按 `seq` 混排。`AgentEvent.turn` 与 `execution.turn` 使用相同的轮次编号，从 1 开始，运行级事件的 `turn` 为空。内容块按 `(executionId, turn, blockId)` 定位，工具调用按 `(executionId, turn, callId)` 定位。不同块可以交错，同一块内顺序固定。
+[AgentEvent.kt](../framework/src/main/kotlin/org/koaks/framework/AgentEvent.kt) 将具体载荷定义为 `org.koaks.framework` 包下的顶层类型，都直接实现 `EventPayload`。例如，模型流中的 `ModelEvent.TextDelta` 映射为 `TextDelta`，本地工具的 `ModelEvent.ToolCallDelta` 映射为 `ToolInputDelta`。应用通过 `event.payload` 匹配这些类型。
 
 ```kotlin
+import org.koaks.core.stream
+import org.koaks.framework.*
+
 editor.stream("保存周报", external = user, sessionId = "weekly").collect { event ->
     when (val part = event.payload) {
-        is Text.Start -> beginBlock(part.blockId)
-        is Text.Delta -> appendText(part.blockId, part.text)
-        is Text.End -> replaceText(part.blockId, part.text)
-        is Reasoning.Delta -> appendSummary(part.blockId, part.text)
-        is Reasoning.End -> replaceSummary(part.blockId, part.text)
-        is Tool.Requested -> showTool(part.callId, part.name)
-        is Tool.Denied -> showDenial(part.callId, part.reason)
-        is Execution.End -> showResult(part.result)
+        is ContextInjected -> showSource(part.source, part.count)
+        is ModelStart -> showModel(part.provider, part.modelId)
+        is TextStart -> beginBlock(part.blockId)
+        is TextDelta -> appendText(part.blockId, part.text)
+        is TextEnd -> replaceText(part.blockId, part.text)
+        is ToolInputStart -> showTool(part.callId, part.name)
+        is InteractionRequested -> showPending(part.interactionId, part.name)
+        is InteractionResolved -> closePending(part.interactionId, part.status)
+        is ToolEnd -> showOutcome(part.callId, part.status, part.reason)
+        is ExecutionEnd -> showResult(part.result)
         else -> Unit
     }
 }
 ```
 
-示例中的渲染函数已绑定当前的 `executionId` 和 `turn`。界面可以立即追加 `Delta`，收到 `End` 时用全文替换该块。假设连续收到「周」「报」两个分片和完整值「周报」，最终只显示一次「周报」。中途失败的开放块随本轮标记为未完成。
+每次执行从 `seq = 1` 开始递增。`(source.executionId, seq)` 唯一标识一条事件。`turn` 从 1 开始，执行级事件的 `turn` 为空。按 `(executionId, turn, blockId)` 定位内容块，按 `(executionId, turn, callId)` 定位工具调用。不同块和不同调用可以交错。规划中的 `TREE` 保留各执行自己的序号，跨执行展示按 Flow 接收顺序排列。
 
 ### 公开事件契约
 
-| 事件 | 触发条件与可见范围 |
+| 事件 | 触发条件和字段 |
 | --- | --- |
-| `Execution.Start`、`Execution.End(result)` | 一次调用的开始与终态，结果只包含允许交付给应用的内容 |
-| `Turn.Start`、`Turn.ModelEnd(reason)` | 模型请求获准、收到有效的模型终态。流意外中断时不合成 `Turn.ModelEnd`，直接报告本轮失败 |
-| `Text.Start / Delta / End`、`Reasoning.Start / Delta / End` | 每个可见块有开始、零至多个增量和完整值。无公开推理内容时省略这一组推理事件 |
-| `Image.Start / Preview / End` | 按本轮块 ID 显示和替换生成的图片。输入附件、原始视频帧和服务商原生引用不进入事件 |
-| `Tool.Requested` | 模型完整成功且调用 ID 可靠后，报告本地工具意图。只含调用标识和名称，原始参数分片留在模型层 |
-| `Tool.Invalid`、`Tool.Denied` | 未找到工具或输入无效时报告前者，权限拒绝时报告后者。两者均跳过执行 |
-| `Approval.Requested` | 已进入审批等待。确认决定由 `permissions.handler` 返回，事件仅用于通知 |
-| `Tool.Start / Progress / End` | 仅为实际启动的本地工具发出。报告进度和结果状态，默认省略敏感输出 |
-| `Turn.End` | 工具与提交均有结论后，报告本轮的执行状态、用量与提交状态。累计用量以 `Execution.End` 为准 |
+| `ExecutionStart / ExecutionProgress / ExecutionEnd` | Runtime 在尝试占用会话前发出开始事件。应用可以报告 `summary`、`completed` 和 `total`，结束时从 `result` 读取最终结果。 |
+| `TurnStart / TurnEnd` | 前置检查全部通过后开始。工具与提交处理完毕，轮次 Hook 退出后报告 `status`、`commitStatus` 和本轮 `usage`。 |
+| `ContextInjected` | 每次非空注入报告 `source`、非空片段数 `count` 和可选的批次估算 `estimatedTokens`。内置指令来源为 `instructions`，自定义注入默认来源为 `hook`。 |
+| `ContextTrimmed` | 本轮裁剪历史时报告 `removedMessages`、请求保留的消息总数 `remainingMessages` 和可选的 `reason`。多次裁剪只报告实际生效的最大值。 |
+| `ModelStart / ModelEnd` | 开始时携带 `provider` 和 `modelId`。结束时携带 `status`、可空的 `reason` 和 `usage`。模型、轮次和执行结果中的用量存在包含关系，不能重复累加。 |
+| `TextStart / TextDelta / TextEnd` | 按块追加增量，收到 `TextEnd` 时用完整文本覆盖已有内容。 |
+| `ReasoningStart / ReasoningDelta / ReasoningEnd` | 按块显示公开推理摘要，收到 `ReasoningEnd` 时用完整摘要覆盖已有内容。无公开摘要时省略这些事件。 |
+| `ImageStart / ImagePreview / ImageEnd` | 预览图按块更新，最终成图替换预览。输入附件和服务商原生引用不进入事件。 |
+| `ToolInputStart / ToolInputDelta / ToolInputEnd` | 开始时报告 `callId` 和 `name`，随后是零到多个原始参数片段 `delta`。`ToolInputEnd` 只关闭输入流。只有完整调用时补齐开始和结束，增量数为零。 |
+| `InteractionRequested / InteractionResolved` | 每次等待审批分配独立的 `interactionId`，通过 `callId` 关联调用。前者提供工具名，后者报告 `Answered`、`TimedOut` 或 `Failed`。 |
+| `ToolStart / ToolProgress / ToolEnd` | 进入执行前发送 `ToolStart`。工具用 `progress(summary)` 报告进度。`ToolEnd` 携带 `status`、`callId`、`name` 和可选的公开原因码 `reason`。跳过时只有 `ToolEnd`。 |
+| `Custom` | 应用和插件提供非空的 `name` 和可选的 `JsonElement` 数据。框架统一补充来源、轮次和序号。 |
 
-已由服务商执行的工具结果随模型消息保留，不触发本地 `onTool`、审批和执行事件。对外不发送密钥、完整上下文、原生协议帧、签名或未经筛选的工具输入和结果。
+**模型和工具分别报告结果。** 模型返回 `Stop` 或 `ToolCalls` 时为 `Completed`，返回 `Length`、`Filtered` 或 `Unknown` 时为 `Incomplete`，返回 `Error` 时为 `Failed`。若流损坏或未产生有效终态，报告 `ModelEnd(Failed)`，结束原因为空。外部取消和收集器异常继续向上传播。
+
+**参数片段默认可见。** `ToolInputDelta.delta` 原样携带本地工具的 JSON 片段，可能包含用户输入和敏感业务数据。片段可能在审批拒绝、模型截断或校验失败前就已交付。应用对日志和客户端转发负责，可按调用聚合后脱敏或直接丢弃片段。`toString()` 省略片段正文，序列化时仍需处理原字段。
+
+模型流的每条工具调用事件都能独立标明执行方。服务商托管工具不触发本地参数、审批或执行事件。框架不转发原始协议帧、服务商凭证、签名、私有推理、完整上下文或工具返回值。应用应检查自行提供的来源标签、进度、原因码和自定义数据。
+
+### 上下文与应用事件
+
+`TurnStart` 之后、`ModelStart` 之前，Loop 按加入顺序报告有效注入，再报告实际裁剪。动态指令在一次执行内只解析一次，每轮采用时都报告。`dropHistory` 只裁剪当前请求，保留的消息数包括当前输入。未通过请求检查的轮次没有上下文事件。
+
+```kotlin
+hooks {
+    onExecution {
+        before { it.events.progress("准备资料", completed = 0, total = 2) }
+    }
+    onTurn {
+        before { turn ->
+            val hits = index.search(turn.context.external, turn.context.execution.input)
+            turn.addContext(hits, source = "knowledge_base")
+            turn.events.emitCustom("retrieval.completed", JsonPrimitive(hits.size))
+        }
+    }
+}
+```
+
+各阶段的 `before` 回调和 `ToolContext` 均可使用 `events`。`events.progress(...)` 总是报告执行级进度。`events.emitCustom(...)` 在模型请求冻结前属于执行级，在已开始的轮次内携带轮次编号。以上例子中，检索完成就能收到 `Custom`，即使预算随后阻止了请求。只有 `ContextInjected` 证明这些内容进入了获准的请求。请在当前协程中发送，避免把发送器存入共享插件。模型重试、上下文压缩和工具流式输出留待对应能力实现。
 
 ### 示例中的一次保存
 
 ```text
-模型层     ToolInputEnd(c1) → ToolCall(c1) → End(ToolCalls)
-运行层     Turn.ModelEnd(ToolCalls) → Tool.Requested(c1) → Approval.Requested(c1)
-同意       Tool.Start(c1) → Tool.End(c1, Success) → 提交 → Turn.End
-拒绝       Tool.Denied(c1) → 提交拒绝结果 → Turn.End
-下一轮     Turn.Start → Text.Start → Text.Delta … → Text.End
-           → Turn.ModelEnd(Stop) → 提交 → Turn.End → Execution.End
+生成     TurnStart → ContextInjected → ModelStart
+         → ToolInputStart(c1) → ToolInputDelta(c1) … → ToolInputEnd(c1)
+         → ModelEnd(Completed, ToolCalls)
+等待     InteractionRequested(i1, c1, save_draft)
+同意     InteractionResolved(i1, c1, Answered) → ToolStart → ToolEnd(Success)
+拒绝     InteractionResolved(i1, c1, Answered) → ToolEnd(Skipped, approval_denied)
+超时     InteractionResolved(i1, c1, TimedOut) → ToolEnd(Skipped, approval_timeout)
+提交     提交助理消息和配对结果 → TurnEnd
+下一轮   TurnStart → ContextInjected → ModelStart → TextStart → TextDelta … → TextEnd
+         → ModelEnd(Completed, Stop) → 提交 → TurnEnd → ExecutionEnd
 ```
+
+`ToolEnd` 的四个状态中，`Success` 表示工具执行成功，`Failed` 表示已知业务错误，`Skipped` 表示未启动，`Unknown` 表示已启动但外部操作结果未知。前两者和常规跳过都会产生配对结果。未知结果会终止执行，调用方应先核对业务状态。
 
 [OpenCode 的会话执行器](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/session/runner/step.ts#L141-L190) 可以在接收模型流期间启动本地工具。Koaks 等整个模型调用确认成功后才发起本地审批和执行。代价是工具启动稍晚，收益是即使参数已经收齐，后续截断也不会触发本地写入。
 
@@ -728,7 +756,7 @@ editor.stream("保存周报", external = user, sessionId = "weekly").collect { e
 
 每个结果都包含 `executionId`、已完成轮数 `completedTurns`、累计用量及其完整性。轮数只统计自身，累计用量包含后代，详见[委托边界](#委托边界)。审批拒绝可以成为一个工具结果，模型随后正常解释原因时，整次执行仍可以完成。
 
-正常收集到末尾时，`SELF` 只收到根执行的一个 `Execution.End`。`TREE` 中每个正常走到终态的执行各有一个 `Execution.End`，仅根执行的终态结束整条流。`run` 只返回根执行的结果。默认按顺序收集事件，慢消费者会产生背压。消费者抛出的异常和外部取消直接传播，清理后不再发送事件，已取消的订阅者不保证收到终态。若消费者在工具执行后、本轮提交前退出，已发生的外部写入仍要通过业务系统核对。断开客户端连接是否取消 Execution 由宿主决定。首版不提供断线回放或后台托管执行。
+正常收集到末尾时，`SELF` 只收到根执行的一个 `ExecutionEnd`。`TREE` 中每个正常走到终态的执行各有一个 `ExecutionEnd`，仅根执行的终态结束整条流。`run` 只返回根执行的结果。默认按顺序收集事件，慢消费者会产生背压。消费者抛出的异常和外部取消直接传播，清理后不再发送事件，已取消的订阅者不保证收到终态。若消费者在工具执行后、本轮提交前退出，已发生的外部写入仍要通过业务系统核对。断开客户端连接是否取消 Execution 由宿主决定。首版不提供断线回放或后台托管执行。
 
 ## 插件与 Hook
 
@@ -744,7 +772,7 @@ editor.stream("保存周报", external = user, sessionId = "weekly").collect { e
 | `onModel` | 每次逻辑模型调用 | `before` 检查已组装的请求，收紧输出上限或停止 | `after` 在模型流结束后读取完整响应或失败原因，以及可用的用量数据 |
 | `onTool` | 每个已校验的本地调用 | `before` 根据用户和确定的参数拒绝调用或要求确认 | `after` 看到成功、拒绝、失败等结果和实际执行情况 |
 
-**`run()` 是调用方法，`Execution` 表示一次完整执行。** `onExecution` 与 `ExecutionContext` 共享这一生命周期。每次执行都有独立的 `executionId`，从 `Execution.Start` 开始，正常收集到末尾时以 `Execution.End(result)` 结束。`stream()` 在收集时启动执行，`run()` 内部只收集一次并返回同一个 `ExecutionResult`。
+**`run()` 是调用方法，`Execution` 表示一次完整执行。** `onExecution` 与 `ExecutionContext` 共享这一生命周期。每次执行都有独立的 `executionId`，从 `ExecutionStart` 开始，正常收集到末尾时以 `ExecutionEnd(result)` 结束。`stream()` 在收集时启动执行，`run()` 内部只收集一次并返回同一个 `ExecutionResult`。
 
 例如同一个 Agent 先用一轮回答问题，再用两轮完成一次需要调用一个工具的请求。实例只触发一次 `onAgent.created`，总计触发两组 `onExecution`、三组 `onTurn`、三组 `onModel` 和一组 `onTool`。实例关闭时触发一次 `onAgent.closed`。
 
@@ -830,7 +858,7 @@ interface CallHooks<B, A> {
 - **`before` 默认为放行**。上下文只开放当前阶段能做的操作。`onExecution.before` 可用 `stop(reason)` 结束运行。`onTurn.before` 还可用 `addContext`、`bindTool` 组装请求。模型阶段只读检查最终请求，可用 `limitOutputTokens` 收紧上限或停止。工具阶段只开放 `deny`、`requireApproval` 等权限操作。
 - **`after` 只读**。它可以查看本阶段的状态、耗时和结果，不能重写已发出的增量、改变审批决定或撤销提交。监听逐块文本和推理内容用 `AgentEvent`。`onModel.after` 不接收可被重复收集的 `Flow`。
 - **多个回调按嵌套顺序执行**。DSL 先按内置策略顺序登记回调，同阶段的自定义回调按声明顺序登记。执行时正序进入、逆序退出，例如 `A.before → B.before → 操作 → B.after → A.after`。只注册 `after` 的块也参与此顺序。多个输出上限取最小值。
-- **只有进入过的块才执行 `after`**。进入一个块时先登记对应的 `after`。停止、拒绝或异常会跳过尚未进入的块。停止发生在发送模型请求之前时，已进入的 `onTurn` 和 `onModel` 以 `Skipped` 退出。工具被拒绝时，已进入的工具 Hook 收到 `Denied`，有 `Tool.Denied` 事件，没有 `Tool.Start` 和 `Tool.End`。
+- **只有进入过的块才执行 `after`**。进入一个块时先登记对应的 `after`。停止、拒绝或异常会跳过尚未进入的块。停止发生在发送模型请求之前时，已进入的 `onTurn` 和 `onModel` 以 `Skipped` 退出。工具被拒绝时，已进入的工具 Hook 收到 `Denied`，事件流报告 `ToolEnd(Skipped)`，没有 `ToolStart`。
 - **失败与取消也会触发 `after`**。`before` 抛出未处理异常时终止运行。已进入的块在退出时按实际状态调用一次 `after`，包括 `Failed` 和 `Cancelled`。取消时只做限时清理，完成后继续传播取消。`after` 的非取消异常由宿主记录，不能覆盖原结果或导致重试。对外事件接收者已取消时，无须向它补发结束事件。
 
 ### 工具审批
@@ -839,8 +867,9 @@ interface CallHooks<B, A> {
 
 1. Loop 根据本轮工具表定位执行器，校验完整输入，再**锁定工具和参数**。无效输入不会触发审批。
 2. `requireApproval` 只标记需要确认，等所有适用的 `before` 放行后才等待用户。**拒绝优先**，任一 `deny` 立即拒绝。多个确认要求针对同一次调用合并为一次交互。
-3. 框架组装 `ApprovalRequest<C>`，包含 `context: AgentContext<C>`、`callId` 和只读的已校验调用。处理器从 `request.context.execution.ref.executionId` 读取执行标识，从 `request.context.external` 读取业务数据。框架发出脱敏的 `Approval.Requested` 通知，随后调用 `permissions.handler`，其类型为 `suspend (ApprovalRequest<C>) -> Boolean`。事件订阅者不具有授权能力。
-4. **确认只对本次调用生效**。明确拒绝、缺失处理器或审批超时都产生拒绝结果，工具执行零次。宿主取消 Execution 时取消等待并向上传播。处理器异常终止运行，确认记录不能跨调用、跨 Execution 或跨租户复用。
+3. `permissions.handler` 的类型仍为 `suspend (ApprovalRequest<C>) -> Boolean`。它从 `request.context.execution.ref.executionId` 读取执行标识，从 `request.context.external` 读取业务数据，并检查已校验的 `request.call`。缺少处理器时直接报告 `ToolEnd(Skipped, approval_unavailable)`。策略直接拒绝和缺少处理器都没有交互事件。
+4. 有处理器时，先发 `InteractionRequested`，再调用处理器。返回 `true` 或 `false` 都发 `InteractionResolved(Answered)`，仅 `true` 放行。`timeoutMillis` 到期时报告 `TimedOut` 并拒绝。处理器抛出非取消异常时报告 `Failed`，跳过工具并以 `approval_failed` 终止执行。外部取消直接传播。
+5. **确认只对本次调用生效**。`permissions.handler` 可以挂起当前协程等待人工答复，返回后在同一次执行中继续。`interactionId` 用来配对两条通知，订阅者无法用它授权工具或恢复执行。取消收集或进程重启后，审批等待不会保留。确认记录不能跨调用、跨 Execution 或跨租户复用。
 
 ### 插件如何复用 Hook
 
@@ -996,9 +1025,9 @@ manager.stream("本周修复了 3 个缺陷，新增了 8 项测试。请生成�
     val source = event.source
     val label = "${source.agentId}/${source.sessionId ?: "-"}/${source.executionId}"
     when (val part = event.payload) {
-        is Text.Delta -> println("[$label] ${part.text}")
-        is Reasoning.Delta -> println("[$label] 公开推理 ${part.text}")
-        is Execution.End -> {
+        is TextDelta -> println("[$label] ${part.text}")
+        is ReasoningDelta -> println("[$label] 公开推理 ${part.text}")
+        is ExecutionEnd -> {
             if (source.parent == null) showResult(part.result)
             else println("[$label] 子任务结束")
         }
@@ -1011,17 +1040,17 @@ manager.stream("本周修复了 3 个缺陷，新增了 8 项测试。请生成�
 
 | 来源 | `seq` | 事件 | `SELF` | `TREE` |
 | --- | --- | --- | --- | --- |
-| manager / A | 1 | `Execution.Start` | 可见 | 可见 |
-| manager / A | 5 | `Tool.Start(c1, "subagent")` | 可见 | 可见 |
-| researcher / B | 1 | `Execution.Start` | 隐藏 | 可见 |
-| researcher / B | 4 | `Text.Delta` | 隐藏 | 可见 |
-| researcher / B | 8 | `Execution.End` | 隐藏 | 可见 |
-| manager / A | 6 | `Tool.End(c1, Success)` | 可见 | 可见 |
-| manager / A | 11 | `Tool.Start(c2, "subagent")` | 可见 | 可见 |
-| researcher / C | 1 | `Execution.Start` | 隐藏 | 可见 |
-| researcher / C | 8 | `Execution.End` | 隐藏 | 可见 |
-| manager / A | 12 | `Tool.End(c2, Success)` | 可见 | 可见 |
-| manager / A | … | `Execution.End` | 可见 | 可见 |
+| manager / A | 1 | `ExecutionStart` | 可见 | 可见 |
+| manager / A | 7 | `ToolStart(c1, "subagent")` | 可见 | 可见 |
+| researcher / B | 1 | `ExecutionStart` | 隐藏 | 可见 |
+| researcher / B | 5 | `TextDelta` | 隐藏 | 可见 |
+| researcher / B | 9 | `ExecutionEnd` | 隐藏 | 可见 |
+| manager / A | 8 | `ToolEnd(Success, c1, "subagent")` | 可见 | 可见 |
+| manager / A | 15 | `ToolStart(c2, "subagent")` | 可见 | 可见 |
+| researcher / C | 1 | `ExecutionStart` | 隐藏 | 可见 |
+| researcher / C | 9 | `ExecutionEnd` | 隐藏 | 可见 |
+| manager / A | 16 | `ToolEnd(Success, c2, "subagent")` | 可见 | 可见 |
+| manager / A | … | `ExecutionEnd` | 可见 | 可见 |
 
 Runtime 在同一次子执行中取得结果并按观察范围转发事件。`TREE` 中每条公开事件都保留原始 `source`、`turn` 和 `seq`，向根调用的接收者交付一次。嵌套委托只记录直接父调用，沿 `parent.executionId` 即可还原树。转发不重新编号、不包装为另一种载荷，也不再次收集子 Agent 的冷流。首版无需全局 EventBus 或额外的 `traceId`。
 
@@ -1035,7 +1064,7 @@ Runtime 在同一次子执行中取得结果并按观察范围转发事件。`TR
 | 权限与审批 | 每次委托重新映射 `external` 并检查权限，子执行的有效权限受所有祖先的授权上限约束。追问不沿用上次的审批，子任务中的敏感工具仍需单独审批 |
 | 生命周期 | 采用结构化并发，按工具顺序串行等待。父执行取消时向下取消所有在途委托，清理后继续传播取消。子执行的截止时间不能晚于父级 |
 | 深度与轮数 | 根深度为 0，每次委托加 1。建议 `subAgents` 中的 `maxDepth` 默认为 2，允许两层后代，子级只能收紧剩余深度。超限时在启动前拒绝，不能通过递归重置深度。每个执行独立计算 `maxTurns` |
-| 用量 | 各自的 `Turn.End.usage` 只计本轮模型用量。子树用量逐级计入父预算，子调用也受祖先剩余预算约束。根 `Execution.End` 已含全部后代，调用者不能再累加子终态。任一层用量缺失时，向上标记统计不完整 |
+| 用量 | 各自的 `TurnEnd.usage` 只计本轮模型用量。子树用量逐级计入父预算，子调用也受祖先剩余预算约束。根 `ExecutionEnd` 已含全部后代，调用者不能再累加子终态。任一层用量缺失时，向上标记统计不完整 |
 | 失败 | 子执行 `Stopped`、`Incomplete` 或可恢复的 `Failed` 转成可配对的工具错误，父模型可据此继续。外部取消和结果未知的写操作不能当作普通工具错误重试，沿用整次执行的终止规则 |
 
 ## 存储与恢复
@@ -1080,7 +1109,7 @@ interface SessionStore {
 | 场景 | 默认处理 |
 | --- | --- |
 | 不同 `SessionKey` | 可并发执行。应用可在 Runtime 外限制总并发 |
-| 同一 Runtime 中同一会话正在执行 | 新请求收到 `Execution.Start` 和携带 `Failed` 的 `Execution.End`，原因为 `session_busy`。不进入 Loop、不排队。只有占用成功的执行负责在退出时释放会话 |
+| 同一 Runtime 中同一会话正在执行 | 新请求收到 `ExecutionStart` 和携带 `Failed` 的 `ExecutionEnd`，原因为 `session_busy`。不进入 Loop、不排队。只有占用成功的执行负责在退出时释放会话 |
 | 不同进程基于同一版本提交 | 存储原子比较版本。一个成功，另一个得到 `CommitStatus.Conflict`，执行以 `session_conflict` 失败。禁止直接重跑整次执行 |
 | 已知工具写入成功，历史提交失败 | 返回已执行的调用 ID 和提交错误。应用可向业务系统核对结果 |
 | 工具写入或数据库提交时失去连接 | 标记结果未知。根据业务操作标识或 `(SessionKey, executionId, turn)` 核对后再决定是否补偿 |
@@ -1120,28 +1149,40 @@ MySQL 实现可以用会话版本行和轮次表，在短事务内比较版本�
 | 用例 | 必须满足 |
 | --- | --- |
 | 最小 Agent 且无工具 | 只有一次模型调用，文本不重复，Execution 只有一个终态 |
-| 分别用 `run` 和 `stream` 执行同一脚本化场景 | 每种方式各启动一次 Execution，写工具各执行一次。`run` 返回值和流中 `Execution.End.result` 的业务结果一致 |
-| 创建 `stream` 后暂不收集，再收集一次 | 收集前不执行，单次收集同时收到增量与唯一的 `Execution.End` |
+| 分别用 `run` 和 `stream` 执行同一脚本化场景 | 每种方式各启动一次 Execution，写工具各执行一次。`run` 返回值和流中 `ExecutionEnd.result` 的业务结果一致 |
+| 创建 `stream` 后暂不收集，再收集一次 | 收集前不执行，单次收集同时收到增量与唯一的 `ExecutionEnd` |
 | 独立运行 Framework | 仅用脚本化模型和三个回调即可验证 Loop。`onExecution.before` 主动停止时，历史读取、模型调用和提交次数均为零 |
 | 同一 Runtime 内两个请求争用同一 `SessionKey` | 后来的请求以 `session_busy` 结束，不触发执行 Hook，也不释放前一个请求的占用。前一个请求完成或取消后可再次进入 |
 | 同一份协议样例分别驱动 `stream` 和 `generate` | 两次独立测试各请求一次，流终态与直接返回值的消息、停止原因和用量一致 |
+| 适配器只提供流式实现，交错发送文本、推理摘要和工具调用 | 接口默认的 `generate` 只收集一次。没有最终全文时 `TextEnd` 和 `ReasoningEnd` 带回累积值，显式空串可以覆盖增量，最终消息保留各块首次出现的顺序 |
 | 交错文本块、仅有完整值的块、末帧纠正内容 | 按块 ID 更新，保留块顺序。展示值与最后确认值相同，无重复追加 |
-| 同一条消息混合文字、图片、文档，随后调用工具并重载会话 | 输入顺序不变，附件只随原消息保存一次，公开事件没有输入数据 |
+| 同一条消息混合文字、图片、文档，随后调用工具并重载会话 | 输入顺序不变，附件只随原消息保存一次，事件不直接转发用户消息或附件 |
 | 图片预览、最终输出项和整次响应均到达 | 只保存一份成图。截断和断流时不能把预览当成成图 |
 | 服务商读取视频 | 读取结果与调用配对，同名本地工具不会执行，公开事件不含视频帧 |
-| 参数结束后模型返回 `Length` | 允许看到模型层参数事件。运行层报告 `Turn.ModelEnd(Length)`，没有 `Tool.Requested` 或本地写入 |
+| 参数结束后模型返回 `Length` | 能看到本地 `ToolInputEnd` 和 `ModelEnd(Incomplete, Length)`，没有审批、工具执行或提交 |
 | 服务商已执行工具 | 助理消息保留配对结果，本地审批和执行均为零，不重复回填 |
 | 已知缓存与推理明细的用量帧 | 明细不重复计费，每轮与整次运行各自只结算一次 |
 | 模型默认强度、请求覆盖和逐轮调整 | 三种协议按各自字段发送。未设置时保持原请求，覆盖不改变下一轮默认值或已有输出上限 |
-| 监听公开事件 | 可通过 `event.payload` 匹配所有公开事件，不含原始工具参数、私有续接数据或凭证 |
+| 监听公开事件 | `ToolInputDelta.delta` 默认保留本地参数原文。工具返回值、托管参数、私有续接数据和服务商凭证不进入公开事件 |
+| 本地工具的完整参数与分片有差异 | `ToolCallEnd` 的参数进入消息。其后再收到同一调用的分片时拒绝该协议流 |
+| 无效参数进入最终消息 | 保留调用 ID 和空输入，按 `invalid_input` 跳过，审批与写入次数均为零 |
+| 工具分片更换执行方 | `ai-api` 在交付该分片前拒绝协议流，不向应用泄露托管工具输入 |
+| 单独转换一个工具调用事件 | 相同事件反复转换结果一致。只凭当前事件即可过滤托管输入，转换器不维护调用表 |
+| 对照模型与 Agent 事件 | 一轮只有一个 `ModelEvent.End`。模型事件映射不分配序号，不重复派发工具，观察两层事件只收集一次 |
+| 适配器只给出完整调用 | `stream` 与 `generate` 各自交付一次 `ToolCallStart / ToolCallEnd`，不合成增量。本地调用映射出一对 `ToolInputStart / ToolInputEnd`，托管调用没有公开工具事件 |
+| 多次注入和裁剪后放行或停止 | 放行时只报告非空批次和最终裁剪的元数据，停止时没有轮次或上下文事件 |
+| 插件和工具报告进度与自定义事件 | 共用本次执行的递增序号。执行级进度轮次为空，工具进度按调用关联，收集器异常原样传播 |
 | 同一实例调用一次 `run()`，再创建并收集一次 `stream()`，关闭两次 | `created` 和 `closed` 各一次，`onExecution` 共两组。创建冷流不触发执行，`run()` 内部收集不重复触发 |
 | `maxTurns = 2`，第一轮调用两个工具，第二轮返回文本 | 两组 `onTurn`、两组 `onModel`、两组 `onTool`。第一轮的模型回调先退出，两个工具处理和提交均完成后才退出该轮。最终 `completedTurns` 为 2 |
 | A、B、C 三个回调，B 在进入时停止 | 依次执行 A.before、B.before、B.after、A.after。C 不进入，实际操作不执行 |
 | 多条规则要求确认，另一条拒绝 | 拒绝优先，交互和执行均为零。移除拒绝规则后只确认一次 |
-| 需要确认但处理器缺失或超时 | 工具执行零次，收到拒绝结果。所有已进入的工具回调以 `Denied` 退出 |
+| 需要确认但处理器缺失或超时 | 缺失时没有交互，超时时收到配对的 `TimedOut`。两者都跳过工具，已进入的工具回调以 `Denied` 退出 |
+| 审批处理器抛出非取消异常 | 收到 `InteractionResolved(Failed)` 和 `ToolEnd(Skipped)`，本轮不提交，执行以 `approval_failed` 结束 |
+| 工具权限 Hook 抛出异常 | 本次调用以 `ToolEnd(Skipped, hook_failed)` 结束，本轮失败，工具执行零次 |
+| 收集器在参数增量、审批开始或审批答复时抛出异常 | 原异常传给调用方，不再发送事件，不启动该工具 |
 | 同一个 Agent 并发服务两个同名会话的租户 | 历史、工具权限、动态指令、轮数和用量互不串用 |
 | 自定义 Hook 加入临时检索片段 | 补充内容只改变模型请求。工具能读到本轮冻结的请求，历史和之前的消息快照保持不变 |
-| 上一轮成功，下一轮在检查阶段停止 | 新一轮的 `execution.request` 为空，不能读到上一轮的请求。没有新的 `Turn.Start` 或 `Turn.End`，`completedTurns` 保持不变 |
+| 上一轮成功，下一轮在检查阶段停止 | 新一轮的 `execution.request` 为空，不能读到上一轮的请求。没有新的 `TurnStart` 或 `TurnEnd`，`completedTurns` 保持不变 |
 | 两种业务上下文复用同一个检索插件 | 各自的选择函数提供分区 ID，插件的 `context.external` 类型始终为 `String`，`context.execution.ref.executionId` 与本次调用一致 |
 | 两次执行复用会话 | 动态指令每次求值一次，轮数重置，已提交历史可见 |
 | 同一会话先收集一次 `stream()` 再调用一次 `run()` | 两次执行的 `executionId` 不同。每次执行的 Hook 上下文、事件、最终结果与所有已提交轮次使用同一个 `executionId` |
@@ -1150,7 +1191,7 @@ MySQL 实现可以用会话版本行和轮次表，在短事务内比较版本�
 | DSL 声明顺序变化、重复配置 | 独立块调换顺序行为不变，冲突的单值配置在构建时失败 |
 | 两个工具调用的分片交错 | 分片不串联，调用与结果配对，按响应顺序执行 |
 | 参数完整后发生截断、断流或重复终态 | 审批和工具执行均为零，本轮未提交 |
-| 用户拒绝保存 | 工具执行零次，拒绝结果可回填模型，下一轮可以正常解释 |
+| 用户拒绝保存 | 收到 `InteractionResolved(Answered)` 和 `ToolEnd(Skipped, approval_denied)`，工具执行零次，配对结果可供模型解释 |
 | 审批等待中取消 | 工具、Turn、Execution 已进入的回调按内到外以 `Cancelled` 退出，释放会话占用，取消继续传播 |
 | 最后一轮请求工具、用量缺失 | 不额外发起越界模型调用。下一次 `onTurn` 以 `Skipped` 退出，停止原因是 `turn_limit`，未知用量不按零结算 |
 | 两个写入者使用相同版本 | 最多一个提交成功，冲突不会触发自动重跑 |
@@ -1161,13 +1202,13 @@ MySQL 实现可以用会话版本行和轮次表，在短事务内比较版本�
 
 | 用例 | 必须满足 |
 | --- | --- |
-| 用同一份脚本分别测试 `run`、`SELF`、`TREE` | 每次只执行一次委托，父模型收到同一份工具结果。`run` 只返回根结果，`SELF` 只显示根事件，`TREE` 中子终态先于对应的父 `Tool.End`，根终态最后到达 |
+| 用同一份脚本分别测试 `run`、`SELF`、`TREE` | 每次只执行一次委托，父模型收到同一份工具结果。`run` 只返回根结果，`SELF` 只显示根事件，`TREE` 中子终态先于对应的父 `ToolEnd`，根终态最后到达 |
 | 两次委托同一子 Agent 都省略 `sessionId` | 返回两个不同的子会话 ID，第二次看不到第一次的历史。即使根执行没有会话，两次也互相隔离 |
 | 子任务汇报后带回同一 ID 追问 | 子模型能看到上次已提交的任务与回答。两次 `source.sessionId` 相同，`executionId` 不同，各自的 `seq` 和轮次从 1 开始，`parent` 指向各自的父工具调用。执行期插件状态不复用 |
 | 引用其他租户、根执行、父级或目标 Agent 的子会话，或使用未知 ID | 拒绝访问，不读取历史、不调用子模型、不自动新建。合法的原会话不受影响 |
 | 根执行结束、失败、取消或收集者提前退出 | 在途任务退出，临时存储和占用全部释放。即使下次请求使用同一个根会话 ID，也无法用旧子会话 ID 追问 |
 | 追问时目标子会话仍被占用或上一轮未提交 | 忙时返回 `session_busy`，不插入消息。占用释放后仅能读取已提交的历史 |
-| A 委托 B，B 委托 C，最大深度为 2 | C 的直接父级是 B，根收集者只收到一份 C 的公开事件。C 再委托时被拒绝，不产生额外的 `Execution.Start` |
+| A 委托 B，B 委托 C，最大深度为 2 | C 的直接父级是 B，根收集者只收到一份 C 的公开事件。C 再委托时被拒绝，不产生额外的 `ExecutionStart` |
 | 父执行有会话，子执行需要业务数据 | 子执行只获得显式映射的 `external`，不加载父会话。父会话仅保存委托调用及配对结果，不保存子执行的内部消息 |
 | 未注册目标、委托被拒或子工具越权 | 前两种情况不启动子执行。后一种情况下，批准委托不能绕过子工具的权限检查 |
 | 子执行失败或父执行被取消 | 可恢复失败回填一次工具错误。取消时终止在途子执行，释放会话占用，不补发成功结果或启动下一轮 |

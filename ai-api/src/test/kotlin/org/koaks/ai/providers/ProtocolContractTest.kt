@@ -89,6 +89,7 @@ class ProtocolContractTest {
                 when (scenario) {
                     "answer" -> {
                         assertEquals("草稿已保存", response.message.text)
+                        assertEquals(response.message.text, events.filterIsInstance<ModelEvent.TextEnd>().single().text)
                         assertEquals(FinishReason.Stop, response.finish)
                     }
                     "length" -> assertEquals(FinishReason.Length, response.finish)
@@ -96,7 +97,16 @@ class ProtocolContractTest {
                         assertEquals(FinishReason.ToolCalls, response.finish)
                         val input = if (scenario == "invalid") null else """{"title":"Koaks"}"""
                         assertEquals(ToolCallBlock("c1", "save", input), response.message.blocks.single())
-                        assertEquals(scenario == "invalid", events.any { it is ModelEvent.ToolInputError })
+                        // Both tool fixtures produce one call followed by the terminal ModelEvent.End.
+                        val updates = events.dropLast(1)
+                        assertEquals(ModelEvent.ToolCallStart("c1", "save"), updates.first())
+                        val deltas = updates.drop(1).dropLast(1)
+                        assertTrue(deltas.isNotEmpty())
+                        assertTrue(deltas.all {
+                            it is ModelEvent.ToolCallDelta && it.callId == "c1" && it.executor == ToolExecutor.Local
+                        })
+                        val toolEnd = assertIs<ModelEvent.ToolCallEnd>(updates.last())
+                        assertEquals(response.message.blocks.single(), toolEnd.call)
                     }
                 }
             }
@@ -157,6 +167,30 @@ class ProtocolContractTest {
         val replay = Messages.encode("demo", request.copy(messages = listOf(response.message)), 60)
         assertTrue("private-marker" in replay)
         assertNull(response.usage)
+    }
+
+    @Test
+    fun messagesReplaysTextFromTheOpeningFrameAndFollowingDeltasOnce() = runBlocking<Unit> {
+        val input = listOf(
+            """{"type":"message_start","message":{}}""",
+            """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"first"}}""",
+            """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" second"}}""",
+            """{"type":"content_block_stop","index":0}""",
+            """{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"private-marker"}}""",
+            """{"type":"content_block_stop","index":1}""",
+            """{"type":"message_delta","delta":{"stop_reason":"end_turn"}}""",
+            """{"type":"message_stop"}""",
+        )
+        val events = scripted(Messages, input).stream(request).toList()
+        val message = assertIs<ModelEvent.End>(events.last()).response.message
+        assertEquals("first second", message.text)
+        assertEquals(message.text, events.filterIsInstance<ModelEvent.TextEnd>().single().text)
+        assertFalse("private-marker" in events.toString())
+        val replay = Messages.encode("demo", request.copy(messages = listOf(message)), 60)
+        val assistant = Json.parseToJsonElement(replay).jsonObject.getValue("messages").jsonArray.single()
+        val blocks = assistant.jsonObject.getValue("content").jsonArray
+        assertEquals(JsonPrimitive(message.text), blocks.first().jsonObject["text"])
+        assertEquals(JsonPrimitive("private-marker"), blocks.last().jsonObject["data"])
     }
 
     @Test

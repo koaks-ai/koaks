@@ -28,7 +28,9 @@ class InstructionsScope<C : Any> internal constructor() {
         val segments = parts.toList()
         val plugin = Plugin<Instructions<C>> { registry ->
             registry.onTurn {
-                before { turn -> turn.addContext(turn.context.external.resolve(turn.context.execution)) }
+                before { turn ->
+                    turn.addContext(turn.context.external.resolve(turn.context.execution), source = "instructions")
+                }
             }
         }
         hooks.plugin(plugin) { external -> Instructions(external, segments) }
@@ -39,12 +41,12 @@ class InstructionsScope<C : Any> internal constructor() {
         val external: C,
         val parts: List<suspend InstructionContext<C>.() -> String>,
     ) {
-        private var resolved: String? = null
+        private var resolved: List<String>? = null
 
-        suspend fun resolve(execution: ExecutionContext): String {
+        suspend fun resolve(execution: ExecutionContext): List<String> {
             resolved?.let { return it }
             val scope = InstructionContext(AgentContext(execution, external))
-            return parts.map { it(scope) }.filter { it.isNotBlank() }.joinToString("\n").also { resolved = it }
+            return parts.map { it(scope) }.also { resolved = it }
         }
     }
 }

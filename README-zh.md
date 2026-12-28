@@ -8,7 +8,7 @@ Koaks 2.0 是面向服务端的 Kotlin/JVM Agent 框架。多个请求可以复�
 
 ## 构建
 
-使用 JDK 21 和仓库自带的 Gradle Wrapper。测试使用脚本模型和本地 HTTP 服务，无需 API Key。
+使用 JDK 21 和仓库自带的 Gradle Wrapper。默认测试使用脚本模型和本地 HTTP 服务，无需 API Key。
 
 ```sh
 ./gradlew clean build
@@ -23,12 +23,25 @@ Koaks 2.0 是面向服务端的 Kotlin/JVM Agent 框架。多个请求可以复�
 
 `:agent` 模块的 Maven 发布坐标为 `org.koaks:koaks`。
 
+## 快速上手
+
+[QuickStart.kt](examples/src/main/kotlin/examples/QuickStart.kt) 用 `agent { }` 定义一个天气助手，回答「杭州现在天气怎么样？」。模型调用 `get_weather` 工具，从 [Open-Meteo](https://open-meteo.com/en/docs) 查询气温、降水量和风速。示例只收集一次 `assistant.stream(...)`，按顺序打印从 `ExecutionStart` 到 `ExecutionEnd` 的每条事件和最终回答。
+
+可以直接在 `QuickStart.kt` 顶部填写 `API_KEY`、`BASE_URL` 和 `MODEL_ID`。请勿提交真实密钥。留空 `API_KEY` 时，示例读取 Git 忽略的 `examples/local.properties`，格式见[配置模板](examples/local.properties.example)。选择支持工具调用的 OpenAI Responses 兼容模型。运行示例会调用真实模型，可能产生费用。
+
+在仓库根目录运行以下命令。
+
+```sh
+./gradlew -q :examples:run
+```
+
 ## 连接模型服务
 
 独立调用模型时，在仓库内使用 `implementation(project(":ai-api"))`，发布后使用对应版本的 `org.koaks:ai-api`。使用 Agent 时只需依赖 `org.koaks:koaks`，它会传递引入 `ai-api`。
 
 ```kotlin
-import org.koaks.ai.*
+import org.koaks.ai.ModelRequest
+import org.koaks.ai.UserMessage
 import org.koaks.ai.providers.OpenAI
 
 suspend fun answer(modelId: String, prompt: String): String {
@@ -43,7 +56,9 @@ suspend fun answer(modelId: String, prompt: String): String {
 
 也可调用 `openai.chatCompletions(modelId)` 或 `org.koaks.ai.providers.Anthropic(key).messages(modelId)`。两个服务商都接受包含版本路径的 `baseUrl`，例如兼容服务的 `https://example.com/v1`。无密钥的本地服务可以使用 `OpenAI(null, baseUrl)`。Messages 默认输出上限是 4096 个 Token。请求与服务商都指定上限时取较小值。
 
-示例只调用一次。服务端应用可以复用服务商实例，在关闭应用时调用 `close()`。传入的 JDK `HttpClient` 仍由应用关闭。需要进度和结果时使用 `llm.generate(request) { event -> … }`，也可以只收集一次 `llm.stream(request)` 并读取最后的 `ModelEvent.End`。先后调用这两个方法会发送两次请求。
+[`Model.generate`](ai-api/src/main/kotlin/org/koaks/ai/Model.kt) 是接口的默认方法。它只收集一次 `stream()`，返回最后一个 `ModelEvent.End` 中的响应。需要同时观察增量时，使用 `llm.generate(request) { event -> … }`。需要观察包括终态在内的每个事件时，直接收集 `llm.stream(request)`。先后调用这两个方法会发送两次请求。
+
+服务端应用可以复用服务商实例，在关闭应用时调用 `close()`。传入的 JDK `HttpClient` 仍由应用关闭。
 
 ### 思考强度
 
@@ -75,7 +90,7 @@ suspend fun analyze(client: OpenAI, modelId: String, question: String): ModelRes
 
 ## 用本地模型运行一次问答
 
-接入自己的 SDK 时，用 `eventModel` 发出内容事件，等整次调用确认结束后返回 `ModelFinish`。Koaks 负责组装完整消息和唯一终态。只使用模型接口时可以单独依赖 `ai-api`。
+接入自己的 SDK 时，用 `eventModel` 发出标准化的 `ModelEvent.Content`，等整次调用确认结束后返回 `ModelFinish`。每次收集都有独立的 [ResponseFold](ai-api/src/main/kotlin/org/koaks/ai/ResponseFold.kt)，负责累积文本和公开推理摘要、收集工具调用并组装 `AssistantMessage`。适配器只需实现流式调用。
 
 ```kotlin
 import kotlinx.coroutines.runBlocking
@@ -88,7 +103,8 @@ fun main() = runBlocking {
     val echo = eventModel(ModelRef("local", "echo", "test")) { request ->
         val text = (request.messages.last() as UserMessage).text
         emit(ModelEvent.TextStart("t"))
-        emit(ModelEvent.TextEnd("t", text))
+        emit(ModelEvent.TextDelta("t", text))
+        endText("t")
         ModelFinish(FinishReason.Stop)
     }
 
@@ -99,9 +115,67 @@ fun main() = runBlocking {
 }
 ```
 
-只要最终结果时调用 `run`。需要过程事件时，收集 `stream` 并从 `Execution.End` 读取结果。每次收集都会触发一次独立执行。[AgentTest](agent/src/test/kotlin/org/koaks/AgentTest.kt) 展示了如何给插件传入业务数据、隔离会话以及取消执行。
+[ModelEvent](ai-api/src/main/kotlin/org/koaks/ai/ModelEvent.kt) 使用扁平命名，例如 `ModelEvent.TextStart`、`ModelEvent.TextDelta` 和 `ModelEvent.TextEnd`。内容事件都实现 `ModelEvent.Content`。`endText(id)` 和 `endReasoning(id)` 使用已累积的增量分别发出 `ModelEvent.TextEnd` 和 `ModelEvent.ReasoningEnd`。服务商提供最终全文时，传入第二个参数即可覆盖增量。
+
+有参数分片时，每条 `ModelEvent.ToolCallDelta(callId, fragment, executor)` 都要带上与 `ModelEvent.ToolCallStart` 一致的执行方。只有完整调用时，直接发 `ModelEvent.ToolCallEnd(call)`，`ai-api` 自动补齐 `ModelEvent.ToolCallStart`。返回 `ModelFinish` 后，`eventModel` 发出唯一的 `ModelEvent.End(response)`。示例见 [ScriptedInventory.kt](examples/src/main/kotlin/examples/ScriptedInventory.kt)。
+
+只要最终结果时调用 `run`。需要过程事件时，收集 `stream` 并从 `ExecutionEnd` 读取结果。每次收集都会触发一次独立执行。[AgentTest](agent/src/test/kotlin/org/koaks/AgentTest.kt) 展示了如何给插件传入业务数据、隔离会话以及取消执行。
 
 复用会话时，模型请求默认包含该会话已提交的全部历史。省略 `sessionId` 时，Koaks 跳过会话存储。
+
+## 观察 Agent 执行
+
+[事件打印器](examples/src/main/kotlin/examples/AgentEventPrinter.kt) 按轮次分隔输出，依次显示序号、累计耗时、轮次、事件名和内容。`—` 表示执行级事件，`T1` 和 `T2` 标识轮次。每个文本和工具参数分片单独打印，模型调用和执行结束时列出 Token 用量。
+
+真实模型只会触发本次执行涉及的事件。要一次查看全部 27 类 Agent 事件，运行下面的离线[库存示例](examples/src/main/kotlin/examples/AgentEvents.kt)。它使用脚本模型、示例图片文件 ID 和自动同意的模拟审批。Koaks 实际执行库存工具、裁剪历史并提交会话。无需 API Key。
+
+```sh
+./gradlew -q :examples:runAgentEvents --args=--scripted
+```
+
+省略 `--scripted` 会使用 QuickStart 配置的真实模型查询示例商品 K-21 的库存，跳过模拟审批。模型请求可能计费。
+
+```sh
+./gradlew -q :examples:runAgentEvents
+```
+
+加上 `--show-model` 可以在同一次收集中对照模型与 Agent 两层事件。带 `↳` 的行显示模型事件，带序号的行显示 Agent 事件。
+
+```sh
+./gradlew -q :examples:runAgentEvents --args="--scripted --show-model"
+```
+
+一次收集可以同时观察模型、上下文、工具和审批。按 `event.payload` 匹配[公开事件](framework/src/main/kotlin/org/koaks/framework/AgentEvent.kt)。例如，模型层的 `ModelEvent.TextDelta` 在 Agent 层对应 `TextDelta`，本地工具的 `ModelEvent.ToolCallStart` 对应 `ToolInputStart`。
+
+```kotlin
+import org.koaks.core.Agent
+import org.koaks.core.stream
+import org.koaks.framework.*
+
+suspend fun observe(assistant: Agent<Unit>, prompt: String): ExecutionResult {
+    var result: ExecutionResult? = null
+    assistant.stream(prompt).collect { event ->
+        when (val part = event.payload) {
+            is ContextInjected -> println("Context ${part.source} (${part.count})")
+            is TextDelta -> print(part.text)
+            is ModelEnd -> println("Model ${part.status}")
+            is ToolInputStart -> println("Preparing ${part.name}")
+            is InteractionRequested -> println("Awaiting approval for ${part.name}")
+            is InteractionResolved -> println("Interaction ${part.status}")
+            is ToolEnd -> println("${part.name} ${part.status}")
+            is ExecutionEnd -> result = part.result
+            else -> Unit
+        }
+    }
+    return checkNotNull(result)
+}
+```
+
+**`ToolInputDelta.delta` 默认包含本地工具的原始参数片段。** 片段可能在校验、审批甚至模型截断前到达。应用按 `executionId`、`turn` 和 `callId` 关联片段，写入日志或转发给客户端前应脱敏。`ToolInputEnd` 仅表示参数流结束。执行以 `ToolStart` 为准，跳过的调用直接发出 `ToolEnd(Skipped)`。服务商托管工具的参数和工具返回值不会作为本地工具事件发送。
+
+`permissions.handler` 继续负责审批。`InteractionResolved(Answered)` 包括同意和拒绝，超时为 `TimedOut`，处理器异常为 `Failed`。用 `interactionId` 配对通知。缺少处理器或策略直接拒绝时，工具跳过执行，也不会产生交互事件。
+
+在 `before` 回调或工具中，通过 `events.progress("Indexing", 1, 3)` 报告整次执行的进度，通过 `events.emitCustom("index.ready", JsonPrimitive(42))` 发送自定义 JSON。工具内的 `progress("Reading")` 只报告当前调用的进度。`ContextInjected` 与 `ContextTrimmed` 仅报告本轮采用的上下文元数据。详见[事件契约](docs/koaks-2.0-design.md#公开事件契约)。
 
 ## 多模态输入与图片生成
 
@@ -154,7 +228,7 @@ suspend fun draw(client: OpenAI, modelId: String): List<ByteArray> {
 }
 ```
 
-`ImageGeneration(partialImages = 2)` 请求两张预览图。流式调用时，按块 ID 用 `Image.End` 的成图替换 `Image.Preview`。用 Agent 时从 `ExecutionResult.Completed.images` 读取本次执行生成的图片，预览、输入和历史图片不计入结果。
+`ImageGeneration(partialImages = 2)` 请求两张预览图。流式调用时，按块 ID 用 `ImageEnd` 的成图替换 `ImagePreview`。用 Agent 时从 `ExecutionResult.Completed.images` 读取本次执行生成的图片，预览、输入和历史图片不计入结果。
 
 ## 工具调用与审批
 

@@ -8,7 +8,7 @@ The loop supports multiple model turns, typed local tools, approvals, context an
 
 ## Build
 
-Use JDK 21 and the Gradle wrapper. The tests use scripted models and local HTTP servers and require no API keys.
+Use JDK 21 and the Gradle wrapper. The default tests use scripted models and local HTTP servers and require no API keys.
 
 ```sh
 ./gradlew clean build
@@ -23,12 +23,25 @@ Use JDK 21 and the Gradle wrapper. The tests use scripted models and local HTTP 
 
 The `:agent` module publishes as `org.koaks:koaks`.
 
+## Quick start
+
+[QuickStart.kt](examples/src/main/kotlin/examples/QuickStart.kt) defines a weather assistant with `agent { }` and asks about the weather in Hangzhou. The model calls `get_weather` to fetch temperature, precipitation and wind speed from [Open-Meteo](https://open-meteo.com/en/docs). The example collects `assistant.stream(...)` once and prints every event from `ExecutionStart` through `ExecutionEnd`, including the final answer.
+
+Set `API_KEY`, `BASE_URL` and `MODEL_ID` at the top of `QuickStart.kt`. Keep real keys out of commits. Leaving `API_KEY` blank loads the Git-ignored `examples/local.properties` file shown in the [configuration template](examples/local.properties.example). Choose an OpenAI Responses-compatible model that supports tool calls. Running the example calls a live model and may incur charges.
+
+Run this command from the repository root.
+
+```sh
+./gradlew -q :examples:run
+```
+
 ## Connect to a model service
 
 For standalone model calls, use `implementation(project(":ai-api"))` inside this repository or the matching version of `org.koaks:ai-api` once published. For agents, `org.koaks:koaks` brings in `ai-api` transitively.
 
 ```kotlin
-import org.koaks.ai.*
+import org.koaks.ai.ModelRequest
+import org.koaks.ai.UserMessage
 import org.koaks.ai.providers.OpenAI
 
 suspend fun answer(modelId: String, prompt: String): String {
@@ -43,7 +56,9 @@ suspend fun answer(modelId: String, prompt: String): String {
 
 You can also use `openai.chatCompletions(modelId)` or `org.koaks.ai.providers.Anthropic(key).messages(modelId)`. Both providers accept a `baseUrl` including the API version, such as `https://example.com/v1`. For a keyless local server use `OpenAI(null, baseUrl)`. Messages defaults to 4096 output tokens. When both the request and provider specify a limit, the lower one wins.
 
-This example makes one call. Servers can share a provider instance and close it at shutdown. The application owns any JDK `HttpClient` it supplies. To get both progress and the result, use `llm.generate(request) { event -> … }` or collect `llm.stream(request)` once and read the final `ModelEvent.End`. Calling both sends two requests.
+[`Model.generate`](ai-api/src/main/kotlin/org/koaks/ai/Model.kt) is a default interface method. It collects `stream()` once and returns the response from the final `ModelEvent.End`. Use `llm.generate(request) { event -> … }` to observe content as it arrives. To observe every event including the terminal event, collect `llm.stream(request)` directly. Calling both sends two requests.
+
+Servers can share a provider instance and close it at shutdown. The application owns any JDK `HttpClient` it supplies.
 
 ### Reasoning effort
 
@@ -75,7 +90,7 @@ Set `reasoningEffort = ReasoningEffort.Medium` inside `agent { }` for an Agent d
 
 ## Try a local model
 
-To integrate your own SDK, emit content through `eventModel` and return `ModelFinish` after the entire response is confirmed. Koaks assembles the message and emits a single terminal event. You can depend on `ai-api` alone for the model interface.
+To integrate an SDK, emit normalized `ModelEvent.Content` events through `eventModel` and return `ModelFinish` once the provider confirms completion. Each collection has its own [ResponseFold](ai-api/src/main/kotlin/org/koaks/ai/ResponseFold.kt). It accumulates text and public reasoning summaries, collects tool calls and assembles the `AssistantMessage`. Adapters only need to implement streaming.
 
 ```kotlin
 import kotlinx.coroutines.runBlocking
@@ -88,7 +103,8 @@ fun main() = runBlocking {
     val echo = eventModel(ModelRef("local", "echo", "test")) { request ->
         val text = (request.messages.last() as UserMessage).text
         emit(ModelEvent.TextStart("t"))
-        emit(ModelEvent.TextEnd("t", text))
+        emit(ModelEvent.TextDelta("t", text))
+        endText("t")
         ModelFinish(FinishReason.Stop)
     }
 
@@ -99,9 +115,67 @@ fun main() = runBlocking {
 }
 ```
 
-Use `run` for the final result or collect `stream` for the events and final `Execution.End`. Each collection starts a new execution. See [AgentTest](agent/src/test/kotlin/org/koaks/AgentTest.kt) for typed plugin inputs, session isolation and cancellation.
+[ModelEvent](ai-api/src/main/kotlin/org/koaks/ai/ModelEvent.kt) uses flat names such as `ModelEvent.TextStart`, `ModelEvent.TextDelta` and `ModelEvent.TextEnd`. All content events implement `ModelEvent.Content`. Call `endText(id)` or `endReasoning(id)` to emit `ModelEvent.TextEnd` or `ModelEvent.ReasoningEnd` with the accumulated deltas. If the provider supplies a final value, pass it as the second argument to replace the deltas.
+
+Each `ModelEvent.ToolCallDelta(callId, fragment, executor)` carries the same executor as `ModelEvent.ToolCallStart`. If the provider gives you only the complete call, emit `ModelEvent.ToolCallEnd(call)` and `ai-api` supplies `ModelEvent.ToolCallStart`. Once the adapter returns `ModelFinish`, `eventModel` emits the single terminal `ModelEvent.End(response)`. See [ScriptedInventory.kt](examples/src/main/kotlin/examples/ScriptedInventory.kt).
+
+Use `run` for the final result or collect `stream` for the events and final `ExecutionEnd`. Each collection starts a new execution. See [AgentTest](agent/src/test/kotlin/org/koaks/AgentTest.kt) for typed plugin inputs, session isolation and cancellation.
 
 When you reuse a session, model requests include its full committed history by default. Omit `sessionId` to skip session storage.
+
+## Observe an agent execution
+
+The [event printer](examples/src/main/kotlin/examples/AgentEventPrinter.kt) separates turns and shows the sequence, elapsed time, turn, event name and details. `—` marks execution-level events and `T1` and `T2` identify turns. Each text or tool argument fragment gets its own row. Model and execution summaries include token usage.
+
+A live model produces only the events relevant to that run. To see all 27 agent event types in one run, use the offline [inventory example](examples/src/main/kotlin/examples/AgentEvents.kt). It uses a scripted model, sample image file IDs and a simulated approval that always accepts. Koaks runs the tool, trims history and commits the session. No API key is required.
+
+```sh
+./gradlew -q :examples:runAgentEvents --args=--scripted
+```
+
+Omit `--scripted` to use the live QuickStart model to check the stock of sample item K-21 without the simulated approval. Model calls may incur charges.
+
+```sh
+./gradlew -q :examples:runAgentEvents
+```
+
+Add `--show-model` to compare both streams in the same collection. Lines marked `↳` show model events, and numbered lines show agent events.
+
+```sh
+./gradlew -q :examples:runAgentEvents --args="--scripted --show-model"
+```
+
+Collect once and match [public events](framework/src/main/kotlin/org/koaks/framework/AgentEvent.kt) on `event.payload` to follow model calls, context changes, local tools and approvals. The agent maps `ModelEvent.TextDelta` to `TextDelta` and a local `ModelEvent.ToolCallStart` to `ToolInputStart`.
+
+```kotlin
+import org.koaks.core.Agent
+import org.koaks.core.stream
+import org.koaks.framework.*
+
+suspend fun observe(assistant: Agent<Unit>, prompt: String): ExecutionResult {
+    var result: ExecutionResult? = null
+    assistant.stream(prompt).collect { event ->
+        when (val part = event.payload) {
+            is ContextInjected -> println("Context ${part.source} (${part.count})")
+            is TextDelta -> print(part.text)
+            is ModelEnd -> println("Model ${part.status}")
+            is ToolInputStart -> println("Preparing ${part.name}")
+            is InteractionRequested -> println("Awaiting approval for ${part.name}")
+            is InteractionResolved -> println("Interaction ${part.status}")
+            is ToolEnd -> println("${part.name} ${part.status}")
+            is ExecutionEnd -> result = part.result
+            else -> Unit
+        }
+    }
+    return checkNotNull(result)
+}
+```
+
+**`ToolInputDelta.delta` exposes raw local tool arguments by default.** Fragments can arrive before validation or approval, even if the model later truncates its output. Group them by `executionId`, `turn` and `callId`. Redact them before logging or forwarding to clients. `ToolInputEnd` closes the argument stream. Watch for `ToolStart` to detect execution. Skipped calls go straight to `ToolEnd(Skipped)`. Hosted tool arguments and tool return values stay out of local tool events.
+
+`permissions.handler` still decides approvals. `InteractionResolved(Answered)` covers both acceptance and refusal. A timeout produces `TimedOut` and a handler exception produces `Failed`. Pair notifications by `interactionId`. A missing handler or a direct policy denial skips the tool without an interaction.
+
+Use `events.progress("Indexing", 1, 3)` on a `before` callback argument or tool context to report overall progress, and `events.emitCustom("index.ready", JsonPrimitive(42))` to send custom JSON. Inside a tool, `progress("Reading")` reports progress for that call alone. `ContextInjected` and `ContextTrimmed` report metadata about the effective request. See the [event contract](docs/koaks-2.0-design.md#公开事件契约).
 
 ## Multimodal input and image generation
 
@@ -154,7 +228,7 @@ suspend fun draw(client: OpenAI, modelId: String): List<ByteArray> {
 }
 ```
 
-Use `ImageGeneration(partialImages = 2)` to request two previews. When streaming, replace each `Image.Preview` with the final `Image.End` for that block ID. `ExecutionResult.Completed.images` contains generated images from the current execution only, excluding previews, inputs and previous executions.
+Use `ImageGeneration(partialImages = 2)` to request two previews. When streaming, replace each `ImagePreview` with the final `ImageEnd` for that block ID. `ExecutionResult.Completed.images` contains generated images from the current execution only, excluding previews, inputs and previous executions.
 
 ## Tool calls and approvals
 

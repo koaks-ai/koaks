@@ -8,10 +8,10 @@ import org.koaks.ai.ModelResponse
 import org.koaks.ai.ToolCallBlock
 import org.koaks.ai.ToolExecutor
 import org.koaks.ai.ToolResultBlock
+import java.util.UUID
 
 /** A public failure code. Never forward raw adapter, tool or approval exceptions to a collector. */
 internal class ExecutionFailure(val reason: String) : RuntimeException(null, null, false, false)
-internal class DeliveryFailure(val original: Exception) : RuntimeException(original)
 
 /** Validate the entire batch before the first tool can have side effects. */
 internal fun ModelResponse.localCalls(): List<ToolCallBlock> {
@@ -38,16 +38,27 @@ internal fun ModelResponse.localCalls(): List<ToolCallBlock> {
 internal class ToolDispatcher<C : Any>(
     private val state: ExecutionState,
     private val external: C,
-    private val approve: (suspend (ApprovalRequest<C>) -> Boolean)?,
-    private val send: suspend (EventPayload) -> Unit,
+    private val approve: (suspend (ApprovalRequest<C>) -> Boolean?)?,
 ) {
     suspend fun dispatch(call: ToolCallBlock): ToolResultBlock {
         currentCoroutineContext().ensureActive()
+        try {
+            return dispatchLocal(call)
+        } catch (error: Exception) {
+            if (error is CancellationException || error is DeliveryFailure) throw error
+            // A decoder, policy or approval handler can fail before the executor is entered.
+            if (call.callId !in state.currentTurn.executed) {
+                val reason = (error as? ExecutionFailure)?.reason ?: "hook_failed"
+                state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, reason))
+            }
+            throw error
+        }
+    }
+
+    private suspend fun dispatchLocal(call: ToolCallBlock): ToolResultBlock {
         val turn = state.currentTurn
-        send(Tool.Requested(call.callId, call.name))
         val tool = turn.tool(call.name) ?: return invalid(call, "unknown_tool")
-        val input = call.input
-        if (input == null || call.callId in turn.invalidInputs) return invalid(call, "invalid_input")
+        val input = call.input ?: return invalid(call, "invalid_input")
         val prepared = try {
             tool.prepare(input)
         } catch (cancel: CancellationException) {
@@ -60,11 +71,13 @@ internal class ToolDispatcher<C : Any>(
         turn.tool = attempt
         return try {
             state.hooks.tool.around {
-                if (attempt.requiresApproval) confirm(attempt)
+                if (attempt.requiresApproval) {
+                    confirm(attempt)
+                }
                 execute(call, prepared).also { attempt.result = it }
             }
         } catch (denied: ToolDenied) {
-            send(Tool.Denied(call.callId, denied.reason))
+            state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, denied.reason))
             checkNotNull(attempt.result)
         } finally {
             turn.tool = null
@@ -72,35 +85,36 @@ internal class ToolDispatcher<C : Any>(
     }
 
     private suspend fun invalid(call: ToolCallBlock, reason: String): ToolResultBlock {
-        send(Tool.Invalid(call.callId, reason))
+        state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, reason))
         return ToolResultBlock(call.callId, reason, isError = true)
     }
 
     private suspend fun confirm(attempt: ToolAttempt) {
         val call = attempt.call
         val handler = approve ?: attempt.deny("approval_unavailable")
-        send(Approval.Requested(call.callId, call.name))
+        val id = UUID.randomUUID().toString()
+        state.emitter.send(InteractionRequested(id, call.callId, call.name))
         val accepted = try {
             handler(ApprovalRequest(AgentContext(state.context, external), call))
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
+            state.emitter.send(InteractionResolved(id, call.callId, InteractionStatus.Failed))
             throw ExecutionFailure("approval_failed")
         }
-        if (!accepted) {
-            attempt.deny("approval_denied")
-        }
+        val status = if (accepted == null) InteractionStatus.TimedOut else InteractionStatus.Answered
+        state.emitter.send(InteractionResolved(id, call.callId, status))
+        if (accepted == null) attempt.deny("approval_timeout")
+        if (!accepted) attempt.deny("approval_denied")
     }
 
     private suspend fun execute(call: ToolCallBlock, prepared: PreparedTool): ToolResultBlock {
         currentCoroutineContext().ensureActive()
-        send(Tool.Start(call.callId, call.name))
+        state.emitter.send(ToolStart(call.callId, call.name))
         currentCoroutineContext().ensureActive()
         state.currentTurn.executed += call.callId
         val result = try {
-            val text = prepared.invoke(state.context, call.callId) {
-                send(Tool.Progress(call.callId, it))
-            }
+            val text = prepared.invoke(state.context, call.callId, state.events)
             ToolResultBlock(call.callId, text)
         } catch (cancel: CancellationException) {
             throw cancel
@@ -111,10 +125,11 @@ internal class ToolDispatcher<C : Any>(
         } catch (_: Exception) {
             // The tool might have applied an external write. Never retry or ask the model to repeat it.
             state.currentTurn.unknownCallId = call.callId
-            send(Tool.End(call.callId, ToolStatus.Unknown))
+            state.emitter.send(ToolEnd(ToolStatus.Unknown, call.callId, call.name))
             throw ExecutionFailure("tool_outcome_unknown")
         }
-        send(Tool.End(call.callId, if (result.isError) ToolStatus.Error else ToolStatus.Success))
+        val status = if (result.isError) ToolStatus.Failed else ToolStatus.Success
+        state.emitter.send(ToolEnd(status, call.callId, call.name))
         return result
     }
 }

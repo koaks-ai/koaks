@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonPrimitive
 import org.koaks.ai.AssistantMessage
 import org.koaks.ai.FinishReason
 import org.koaks.ai.Model
@@ -16,17 +17,28 @@ import org.koaks.ai.ModelEvent
 import org.koaks.ai.ModelRef
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.ModelResponse
+import org.koaks.ai.ToolCallBlock
 import org.koaks.ai.Usage
 import org.koaks.ai.UserMessage
 import org.koaks.core.agent
 import org.koaks.core.run
 import org.koaks.core.stream
 import org.koaks.framework.CommitStatus
-import org.koaks.framework.Execution
+import org.koaks.framework.Custom
+import org.koaks.framework.ExecutionEnd
+import org.koaks.framework.ExecutionProgress
 import org.koaks.framework.ExecutionResult
+import org.koaks.framework.ExecutionStart
+import org.koaks.framework.ModelEnd
+import org.koaks.framework.ModelStart
+import org.koaks.framework.ModelStatus
 import org.koaks.framework.Plugin
-import org.koaks.framework.Text
-import org.koaks.framework.Turn
+import org.koaks.framework.TextDelta
+import org.koaks.framework.TextEnd
+import org.koaks.framework.TextStart
+import org.koaks.framework.ToolProgress
+import org.koaks.framework.TurnEnd
+import org.koaks.framework.TurnStart
 import org.koaks.framework.TurnStatus
 import org.koaks.runtime.AgentRuntime
 import org.koaks.runtime.InMemorySessionStore
@@ -66,18 +78,20 @@ class AgentTest {
         val stream = assistant.stream("hello")
         assertEquals(0, llm.requests.size)
         val events = stream.toList()
-        val result = assertIs<ExecutionResult.Completed>(assertIs<Execution.End>(events.last().payload).result)
+        val result = assertIs<ExecutionResult.Completed>(assertIs<ExecutionEnd>(events.last().payload).result)
         assertEquals("hello", result.text)
         assertEquals(1, result.completedTurns)
         assertEquals(Usage(1, 2), result.usage)
         assertEquals(listOf(result.executionId), events.map { it.source.executionId }.distinct())
-        assertEquals((1L..8L).toList(), events.map { it.seq })
-        assertEquals(listOf(null, 1, 1, 1, 1, 1, 1, null), events.map { it.turn })
+        assertEquals((1L..9L).toList(), events.map { it.seq })
+        assertEquals(listOf(null, 1, 1, 1, 1, 1, 1, 1, null), events.map { it.turn })
         assertEquals(
             listOf(
-                Execution.Start, Turn.Start, Text.Start("t"), Text.Delta("t", "hello"), Text.End("t", "hello"),
-                Turn.ModelEnd(FinishReason.Stop), Turn.End(TurnStatus.Completed, CommitStatus.NotRequired, Usage(1, 2)),
-                Execution.End(result),
+                ExecutionStart, TurnStart, ModelStart("test", "echo"),
+                TextStart("t"), TextDelta("t", "hello"), TextEnd("t", "hello"),
+                ModelEnd(ModelStatus.Completed, FinishReason.Stop, Usage(1, 2)),
+                TurnEnd(TurnStatus.Completed, CommitStatus.NotRequired, Usage(1, 2)),
+                ExecutionEnd(result),
             ),
             events.map { it.payload },
         )
@@ -85,6 +99,49 @@ class AgentTest {
         val answer = assertIs<ExecutionResult.Completed>(assistant.run("hello"))
         assertEquals(result.text, answer.text)
         assertEquals(listOf(1, 1, 1), llm.requests.map { it.messages.size })
+    }
+
+    @Test
+    fun pluginsAndToolsShareOneOrderedStreamWithExecutionProgress() = runBlocking<Unit> {
+        val llm = Script(listOf(calls(ToolCallBlock("a", "read")), answer()))
+        val plugin = Plugin<String> { hooks ->
+            hooks.onExecution {
+                before {
+                    it.events.progress("Preparing", 0, 1)
+                    it.events.emitCustom("project.open", JsonPrimitive(it.context.external))
+                }
+            }
+            hooks.onTool { before { it.events.emitCustom("tool.check") } }
+        }
+        val assistant = agent {
+            model = llm
+            plugin(plugin) { "Koaks" }
+            tools {
+                tool("read", "read") {
+                    progress("Reading")
+                    events.emitCustom("file.lines", JsonPrimitive(42))
+                    events.progress("Read", 1, 1)
+                    "done"
+                }
+            }
+        }
+        val stream = assistant.stream("read")
+        val events = stream.toList()
+        assertEquals((1L..events.size.toLong()).toList(), events.map { it.seq })
+        assertEquals(listOf(
+            null to ExecutionProgress("Preparing", 0, 1),
+            null to Custom("project.open", JsonPrimitive("Koaks")),
+            1 to Custom("tool.check"),
+            1 to ToolProgress("a", "Reading"),
+            1 to Custom("file.lines", JsonPrimitive(42)),
+            null to ExecutionProgress("Read", 1, 1),
+        ), events.filter { it.payload is ExecutionProgress || it.payload is Custom || it.payload is ToolProgress }
+            .map { it.turn to it.payload })
+        val failure = IllegalStateException("collector stopped")
+        assertSame(failure, assertFailsWith<IllegalStateException> {
+            stream.collect { if (it.payload is Custom) throw failure }
+        })
+        assertEquals(2, llm.requests.size)
     }
 
     @Test
@@ -105,7 +162,7 @@ class AgentTest {
         }
 
         val events = assistant.stream("first", key.sessionId).toList()
-        val first = assertIs<Execution.End>(events.last().payload).result.executionId
+        val first = assertIs<ExecutionEnd>(events.last().payload).result.executionId
         val second = assistant.run("second", key.sessionId).executionId
 
         assertNotEquals(first, second)
@@ -163,7 +220,7 @@ class AgentTest {
 
             val failure = IllegalStateException("consumer disconnected")
             val thrown = assertFailsWith<IllegalStateException> {
-                assistant.stream("lost", "chat").collect { if (it.payload is Text.Delta) throw failure }
+                assistant.stream("lost", "chat").collect { if (it.payload is TextDelta) throw failure }
             }
             assertSame(failure, thrown)
             assertIs<ExecutionResult.Completed>(assistant.run("ok", "chat"))
