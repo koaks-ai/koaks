@@ -2,12 +2,16 @@ package org.koaks.ai
 
 import kotlinx.coroutines.flow.Flow
 
-/** Identifies the provider, model, and wire protocol. Keep credentials out of these fields. */
-data class ModelRef(val provider: String, val id: String, val protocol: String)
-
 /** A configured model client. Keep request and decoding state local to each call. */
 interface Model {
-    val ref: ModelRef
+    val info: ModelInfo
+    val ref: ModelRef get() = info.ref
+
+    /**
+     * Resolve the effective request without starting a generation. Policies can inspect the
+     * result before sending it. Preparing an already resolved request must be idempotent.
+     */
+    fun prepare(request: ModelRequest): ModelRequest = request.resolve(info.limits)
 
     /**
      * Streams one generation. On normal completion, emit exactly one [ModelEvent.End] as the
@@ -43,7 +47,8 @@ enum class ReasoningEffort { None, Minimal, Low, Medium, High, XHigh, Max }
 
 /**
  * Ordered conversation messages and optional instructions for a single model call.
- * A null [reasoningEffort] inherits the model default. It is independent of [maxOutputTokens].
+ * [maxOutputTokens] can narrow the model's output limit for this request.
+ * A null [reasoningEffort] inherits the model's configured effort.
  */
 data class ModelRequest(
     val messages: List<Message>,
@@ -52,6 +57,22 @@ data class ModelRequest(
     val maxOutputTokens: Int? = null,
     val reasoningEffort: ReasoningEffort? = null,
 )
+
+internal fun ModelRequest.resolve(
+    limits: ModelLimits,
+    defaultEffort: ReasoningEffort? = null,
+): ModelRequest {
+    require(maxOutputTokens == null || maxOutputTokens > 0) { "Expected a positive output limit" }
+    val limit = limits.maxOutputTokens
+    val output = when {
+        maxOutputTokens == null -> limit
+        limit == null -> maxOutputTokens
+        else -> minOf(maxOutputTokens, limit)
+    }
+    val effort = reasoningEffort ?: defaultEffort
+    if (output == maxOutputTokens && effort == reasoningEffort) return this
+    return copy(maxOutputTokens = output, reasoningEffort = effort)
+}
 
 /** The provider's finish signal mapped to the outcomes understood by the loop. */
 enum class FinishReason { Stop, ToolCalls, Length, Filtered, Error, Unknown }

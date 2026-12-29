@@ -16,7 +16,7 @@ private const val MODEL_ID = "deepseek-flash"
 private data class Coordinates(val latitude: Double, val longitude: Double)
 
 suspend fun main() {
-    OpenAI(apiKey, baseUrl,).use { client ->
+    OpenAI(apiKey, baseUrl, providerId = providerId).use { client ->
         val assistant = agent {
             id = "weather"
             model = client.responses(modelId)
@@ -47,3 +47,4 @@ private val local = Properties().apply {
 internal val apiKey = local.getProperty("responses.apiKey", API_KEY).ifBlank { null }
 internal val baseUrl = local.getProperty("responses.baseUrl", BASE_URL)
 internal val modelId = local.getProperty("responses.model", MODEL_ID)
+internal val providerId = local.getProperty("responses.providerId", "demo")

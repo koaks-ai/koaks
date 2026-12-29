@@ -1,20 +1,19 @@
 package org.koaks.framework
 
 import kotlinx.coroutines.CancellationException
-import org.koaks.ai.ToolResultBlock
 
 /** Unwinds nested hooks on a deliberate stop without cancelling the caller's coroutine. */
 internal class StopExecution(val reason: String) : RuntimeException(null, null, false, false)
 
 /** Callbacks registered for the four stages of a single execution. */
 internal class ExecutionHooks {
-    val execution = HookStage()
-    val turn = HookStage()
-    val model = HookStage()
-    val tool = HookStage()
+    val execution = HookChain()
+    val turn = HookChain()
+    val model = HookChain()
+    val tool = HookChain()
 }
 
-internal class HookStage {
+internal class HookChain {
     private class Callback(val before: suspend () -> Unit, val after: suspend (HookStatus) -> Unit)
     private val callbacks = mutableListOf<Callback>()
 
@@ -24,6 +23,7 @@ internal class HookStage {
 
     /** Runs the stage inside nested callbacks. Only blocks reached on entry participate in cleanup. */
     suspend fun <T> around(
+        statusOf: (T) -> HookStatus,
         recover: (Exception) -> T = { throw it },
         action: suspend () -> T,
     ): T {
@@ -36,16 +36,8 @@ internal class HookStage {
                 callback.before()
             }
             val result = action()
-            status = when (result) {
-                is ExecutionResult.Incomplete -> HookStatus.Incomplete
-                is ExecutionResult.Failed -> HookStatus.Failed
-                is ToolResultBlock -> if (result.isError) HookStatus.Failed else HookStatus.Completed
-                else -> HookStatus.Completed
-            }
+            status = statusOf(result)
             return result
-        } catch (denied: ToolDenied) {
-            status = HookStatus.Denied
-            throw denied
         } catch (stop: StopExecution) {
             status = HookStatus.Skipped
             return recover(stop)

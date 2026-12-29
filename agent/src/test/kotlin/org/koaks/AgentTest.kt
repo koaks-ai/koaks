@@ -14,6 +14,7 @@ import org.koaks.ai.AssistantMessage
 import org.koaks.ai.FinishReason
 import org.koaks.ai.Model
 import org.koaks.ai.ModelEvent
+import org.koaks.ai.ModelInfo
 import org.koaks.ai.ModelRef
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.ModelResponse
@@ -53,7 +54,7 @@ import kotlin.test.assertSame
 
 class AgentTest {
     private class ScriptedModel : Model {
-        override val ref = ModelRef("test", "echo", "local")
+        override val info = ModelInfo(ModelRef("test", "echo", "local"))
         val requests = mutableListOf<ModelRequest>()
         var finish = FinishReason.Stop
         val waiting = CompletableDeferred<Unit>()

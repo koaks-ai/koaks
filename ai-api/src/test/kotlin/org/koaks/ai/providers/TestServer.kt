@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import org.koaks.ai.Model
+import org.koaks.ai.ModelLimits
 import java.net.InetSocketAddress
 import java.net.http.HttpClient
 import java.time.Duration
@@ -39,11 +40,12 @@ internal class TestServer(private val respond: (HttpExchange, Int) -> Unit) : Au
     }
 
     fun model(name: String, timeout: Duration = Duration.ofSeconds(5)): Model {
-        val openai = OpenAI("test-key", url, client, timeout, maxOutputTokens = 90)
+        val openai = OpenAI("test-key", url, client, timeout)
+        val cap = ModelLimits(maxOutputTokens = 90)
         return when (name) {
-            "chat" -> openai.chatCompletions("demo")
-            "responses" -> openai.responses("demo")
-            "messages" -> Anthropic("test-key", url, client, timeout, maxOutputTokens = 90).messages("demo")
+            "chat" -> openai.chatCompletions("demo") { limits = cap }
+            "responses" -> openai.responses("demo") { limits = cap }
+            "messages" -> Anthropic("test-key", url, client, timeout).messages("demo") { limits = cap }
             else -> error("Unknown protocol")
         }
     }

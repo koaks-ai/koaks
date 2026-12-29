@@ -9,7 +9,7 @@ import org.koaks.ai.*
 internal interface Protocol {
     val id: String
     val path: String
-    fun encode(model: String, request: ModelRequest, limit: Int?): String
+    fun encode(model: String, request: ModelRequest): String
     fun decoder(sink: ModelEventSink): Decoder<*>
 }
 

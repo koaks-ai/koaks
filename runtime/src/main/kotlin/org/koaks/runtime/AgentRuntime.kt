@@ -3,6 +3,7 @@ package org.koaks.runtime
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import org.koaks.ai.UserMessage
+import org.koaks.common.id.IdGenerator
 import org.koaks.framework.AgentEvent
 import org.koaks.framework.AgentLoop
 import org.koaks.framework.CommitStatus
@@ -10,7 +11,6 @@ import org.koaks.framework.ExecutionEnd
 import org.koaks.framework.ExecutionRef
 import org.koaks.framework.ExecutionResult
 import org.koaks.framework.ExecutionStart
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -46,7 +46,7 @@ class AgentRuntime(private val store: SessionStore = InMemorySessionStore()) {
             val owner = requireNotNull(sessionScope) { "A session requires a sessionScope" }(external)
             SessionKey(owner, loop.agent.id, it)
         }
-        val ref = ExecutionRef(loop.agent.id, UUID.randomUUID().toString(), sessionId)
+        val ref = ExecutionRef(loop.agent.id, IdGenerator.nextId(), sessionId)
         var seq = 0L
         emit(AgentEvent(ref, ++seq, null, ExecutionStart))
 

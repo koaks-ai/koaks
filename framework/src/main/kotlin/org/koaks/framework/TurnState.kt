@@ -4,6 +4,7 @@ import org.koaks.ai.AssistantMessage
 import org.koaks.ai.Message
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.ModelResponse
+import org.koaks.ai.ToolCallBlock
 import org.koaks.ai.ToolResultBlock
 
 /** One atomic unit for both the local working copy and session storage. */
@@ -22,7 +23,8 @@ internal class TurnState(val historySize: Int) {
     lateinit var candidate: ModelRequest
     var response: ModelResponse? = null
     var commitStatus = CommitStatus.NotCommitted
-    var tool: ToolAttempt? = null
+    var currentToolCall: ToolCallBlock? = null
+    var currentToolResult: ToolResultBlock? = null
     val executed = mutableListOf<String>()
     var unknownCallId: String? = null
     val results = mutableListOf<ToolResultBlock>()
@@ -44,22 +46,20 @@ internal class TurnState(val historySize: Int) {
 
     fun dropHistory(count: Int, reason: String?) {
         check(!::candidate.isInitialized)
-        require(count in 0..historySize)
-        if (count > historyStart) {
-            historyStart = count
-            trimReason = reason
-        }
+        historyStart = count
+        trimReason = reason
     }
 
-    /** Effective context metadata, available once the candidate request has been assembled. */
-    fun contextEvents(): List<EventPayload> {
-        if (historyStart == 0) return injections
-        return injections + ContextTrimmed(historyStart, candidate.messages.size, trimReason)
+    /** Report assembly metadata only for the parts still present in the final request. */
+    fun contextEvents(assembled: ModelRequest, request: ModelRequest): List<EventPayload> {
+        val retained = if (request.instructions == assembled.instructions) injections else emptyList()
+        if (historyStart == 0 || request.messages != assembled.messages) return retained
+        return retained + ContextTrimmed(historyStart, request.messages.size, trimReason)
     }
 
-    fun assemble(messages: List<Message>) {
+    fun assemble(messages: List<Message>): ModelRequest {
         val selected = messages.subList(historyStart, messages.size)
-        candidate = ModelRequest(
+        return ModelRequest(
             messages = java.util.List.copyOf(selected),
             instructions = context.joinToString("\n").ifEmpty { null },
             tools = java.util.List.copyOf(tools.values.map { it.schema }),

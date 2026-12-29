@@ -22,6 +22,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -96,7 +97,9 @@ class ToolLoopTest {
         val llm = Script(listOf(calls(first, second), answer()))
         val store = InMemorySessionStore()
         val trace = mutableListOf<String>()
-        val approvals = mutableListOf<ApprovalRequest<SessionOwner>>()
+        val entered = mutableListOf<ToolCallBlock>()
+        val exits = mutableListOf<ToolAfter<SessionOwner>>()
+        val modelUsages = mutableListOf<Usage?>()
         val contexts = mutableListOf<ExecutionContext>()
         val assistant = agent<SessionOwner>(AgentRuntime(store)) {
             id = key.agentId
@@ -115,10 +118,6 @@ class ToolLoopTest {
                     "saved"
                 }
             }
-            permissions {
-                requireApproval("save")
-                handler = { approvals += it; true }
-            }
             hooks {
                 onExecution {
                     before { trace += "execution" }
@@ -130,14 +129,21 @@ class ToolLoopTest {
                 }
                 onModel {
                     before { trace += "model" }
-                    after { trace += "/model" }
+                    after {
+                        trace += "/model"
+                        modelUsages += it.response?.usage
+                    }
                 }
                 onTool {
                     before {
-                        trace += "before ${it.name}"
-                        if (it.name == "save") it.requireApproval()
+                        trace += "before ${it.call.name}"
+                        assertSame(owner, it.context.external)
+                        entered += it.call
                     }
-                    after { trace += "after ${it.status}" }
+                    after {
+                        trace += "after ${it.status}"
+                        exits += it
+                    }
                 }
             }
         }
@@ -145,6 +151,7 @@ class ToolLoopTest {
         val result = assertIs<ExecutionResult.Completed>(events.result())
         assertEquals("final", result.text)
         assertEquals(2, result.completedTurns)
+        assertEquals(listOf<Usage?>(Usage(2, 3), Usage(5, 7)), modelUsages)
         assertEquals(Usage(7, 10), result.usage)
         assertTrue(result.usageComplete)
         assertEquals(listOf(
@@ -152,8 +159,9 @@ class ToolLoopTest {
             "before save", "save user/secret", "after Completed", "/turn 2",
             "turn 2", "model", "/model", "/turn 0", "/execution",
         ), trace)
-        assertEquals(second, approvals.single().call)
-        assertSame(owner, approvals.single().context.external)
+        assertEquals(listOf(first, second), entered)
+        assertEquals(entered, exits.map { it.call })
+        assertTrue(exits.all { it.context.external === owner })
         assertSame(llm.requests.first(), contexts.single().request)
         val tools = llm.requests.first().tools
         assertEquals(listOf("list", "save"), tools.map { it.name })
@@ -165,18 +173,16 @@ class ToolLoopTest {
         assertEquals(listOf(result.executionId), turns.map { it.executionId }.distinct())
         assertEquals(listOf(ToolResultBlock("a", "private output"), ToolResultBlock("b", "saved")),
             turns.first().output.toolResults)
+        assertEquals(turns.first().output.toolResults, exits.map { it.result })
         assertEquals(listOf(UserMessage("go")) + turns.first().output.messages, llm.requests.last().messages)
         assertEquals((1L..events.size.toLong()).toList(), events.map { it.seq })
         assertTrue(events.all { it.source == ExecutionRef(key.agentId, result.executionId, key.sessionId) })
-        val id = events.map { it.payload }.filterIsInstance<InteractionRequested>().single().interactionId
-        assertTrue(id.isNotBlank())
         assertEquals(listOf(
             ExecutionStart, TurnStart, ModelStart("test", "script"),
             ToolInputStart("a", "list"), ToolInputDelta("a", "{}"), ToolInputEnd("a"),
             ToolInputStart("b", "save"), ToolInputDelta("b", """{"draft_id":"secret"}"""), ToolInputEnd("b"),
             ModelEnd(ModelStatus.Completed, FinishReason.ToolCalls, Usage(2, 3)),
             ToolStart("a", "list"), ToolEnd(ToolStatus.Success, "a", "list"),
-            InteractionRequested(id, "b", "save"), InteractionResolved(id, "b", InteractionStatus.Answered),
             ToolStart("b", "save"), ToolProgress("b", "saving"), ToolEnd(ToolStatus.Success, "b", "save"),
             TurnEnd(TurnStatus.Completed, CommitStatus.Committed, Usage(2, 3)),
             TurnStart, ModelStart("test", "script"), ModelEnd(ModelStatus.Completed, FinishReason.Stop, Usage(5, 7)),
@@ -187,138 +193,79 @@ class ToolLoopTest {
     }
 
     @Test
-    fun validationAndDenialSkipExecutionAndReturnPairedErrors() = runBlocking<Unit> {
+    fun invalidCallsArePairedBeforeTheNextValidToolExecutes() = runBlocking<Unit> {
+        val valid = ToolCallBlock("3", "save", """{"draft_id":"1"}""")
         val llm = Script(listOf(calls(
             ToolCallBlock("1", "unknown"),
             ToolCallBlock("2", "save", """{"wrong":true}"""),
-            ToolCallBlock("3", "save", """{"draft_id":"1"}"""),
-            ToolCallBlock("4", "save", """{"draft_id":"2"}"""),
+            valid,
         ), answer()))
-        var executions = 0
-        var approvals = 0
-        val exits = mutableListOf<HookStatus>()
+        val writes = mutableListOf<String>()
+        val entered = mutableListOf<ToolCallBlock>()
         val assistant = agent {
             model = llm
-            permissions {
-                requireApproval("save")
-                handler = { approvals++; false }
-            }
-            tools { tool<Save>("save", "save draft") { _ -> executions++; "ok" } }
-            hooks {
-                onTool {
-                    before { if (it.callId == "3") it.deny("policy") }
-                    after { exits += it.status }
-                }
-            }
+            tools { tool<Save>("save", "save draft") { draft -> writes += draft.id; "saved" } }
+            hooks { onTool { before { entered += it.call } } }
         }
         val events = assistant.stream("go").toList()
         assertIs<ExecutionResult.Completed>(events.result())
-        assertEquals(0, executions)
-        assertEquals(1, approvals)
-        assertEquals(listOf(HookStatus.Denied, HookStatus.Denied), exits)
+        assertEquals(listOf("1"), writes)
+        assertEquals(listOf(valid), entered)
         val payloads = events.map { it.payload }
-        assertTrue(payloads.none { it is ToolStart })
-        val request = payloads.filterIsInstance<InteractionRequested>().single()
-        assertEquals("4", request.callId)
-        val resolved = InteractionResolved(request.interactionId, "4", InteractionStatus.Answered)
-        assertEquals(resolved, payloads.filterIsInstance<InteractionResolved>().single())
-        val skipped = payloads.filterIsInstance<ToolEnd>()
+        assertEquals(listOf(ToolStart("3", "save")), payloads.filterIsInstance<ToolStart>())
         assertEquals(listOf(
             ToolEnd(ToolStatus.Skipped, "1", "unknown", "unknown_tool"),
             ToolEnd(ToolStatus.Skipped, "2", "save", "invalid_input"),
-            ToolEnd(ToolStatus.Skipped, "3", "save", "policy"),
-            ToolEnd(ToolStatus.Skipped, "4", "save", "approval_denied"),
-        ), skipped)
-        assertTrue(payloads.indexOf(resolved) < payloads.indexOf(skipped.last()))
-        val errors = llm.requests.last().messages.filterIsInstance<ToolResultBlock>()
-        assertEquals(listOf("1", "2", "3", "4"), errors.map { it.callId })
-        assertTrue(errors.all { it.isError })
-        assertEquals(listOf("unknown_tool", "invalid_input", "policy", "approval_denied"), errors.map { it.text })
+            ToolEnd(ToolStatus.Success, "3", "save"),
+        ), payloads.filterIsInstance<ToolEnd>())
+        assertEquals(listOf(
+            ToolResultBlock("1", "unknown_tool", isError = true),
+            ToolResultBlock("2", "invalid_input", isError = true),
+            ToolResultBlock("3", "saved"),
+        ), llm.requests.last().messages.filterIsInstance<ToolResultBlock>())
     }
 
     @Test
-    fun aMissingOrTimedOutApproverFailsClosed() = runBlocking<Unit> {
-        for (timeout in listOf(false, true)) {
-            val llm = Script(listOf(calls(ToolCallBlock("a", "save")), answer()))
-            var executions = 0
-            val assistant = agent {
-                model = llm
-                tools { tool("save", "save") { executions++; "ok" } }
-                permissions {
-                    requireApproval("save")
-                    if (timeout) {
-                        timeoutMillis = 50
-                        handler = { awaitCancellation() }
-                    }
+    fun failingToolHookDoesNotExposeThePreviousResult() = runBlocking<Unit> {
+        val exits = mutableListOf<ToolAfter<Unit>>()
+        val assistant = agent {
+            model = Script(listOf(calls(ToolCallBlock("a", "read"), ToolCallBlock("b", "save"))))
+            tools {
+                tool("read", "read") { "found" }
+                tool("save", "save") { error("must not run") }
+            }
+            hooks {
+                onTool {
+                    before { if (it.call.callId == "b") error("private hook error") }
+                    after { exits += it }
                 }
             }
-            val events = withTimeout(5_000) { assistant.stream("go").toList() }
-            assertIs<ExecutionResult.Completed>(events.result())
-            val payloads = events.map { it.payload }
-            val reason = if (timeout) "approval_timeout" else "approval_unavailable"
-            assertEquals(ToolEnd(ToolStatus.Skipped, "a", "save", reason), payloads.filterIsInstance<ToolEnd>().single())
-            if (timeout) {
-                val request = payloads.filterIsInstance<InteractionRequested>().single()
-                assertEquals(InteractionResolved(request.interactionId, "a", InteractionStatus.TimedOut),
-                    payloads.filterIsInstance<InteractionResolved>().single())
-            } else {
-                assertTrue(payloads.none { it is InteractionRequested || it is InteractionResolved })
-            }
-            assertTrue(payloads.none { it is ToolStart })
-            assertEquals(0, executions)
-        }
-    }
-
-    @Test
-    fun failingApprovalEndsTheInteractionAndFailsClosed() = runBlocking<Unit> {
-        val assistant = agent {
-            model = Script(listOf(calls(ToolCallBlock("a", "save"))))
-            tools { tool("save", "save") { error("must not run") } }
-            permissions {
-                requireApproval("save")
-                handler = { error("private approval failure") }
-            }
         }
         val events = assistant.stream("go").toList()
-        val payloads = events.map { it.payload }
-        val request = payloads.filterIsInstance<InteractionRequested>().single()
-        assertEquals(InteractionResolved(request.interactionId, "a", InteractionStatus.Failed),
-            payloads[payloads.indexOf(request) + 1])
-        assertEquals(ToolEnd(ToolStatus.Skipped, "a", "save", "approval_failed"),
-            payloads.filterIsInstance<ToolEnd>().single())
-        assertTrue(payloads.none { it is ToolStart })
-        assertFalse(events.toString().contains("private approval failure"))
-        assertEquals("approval_failed", assertIs<ExecutionResult.Failed>(events.result()).reason)
+        val result = assertIs<ExecutionResult.Failed>(events.result())
+        assertEquals("hook_failed", result.reason)
+        assertEquals(listOf("a"), result.executedCallIds)
+        assertEquals(listOf("a", "b"), exits.map { it.call.callId })
+        assertEquals(listOf("read", "save"), exits.map { it.call.name })
+        assertEquals(listOf(HookStatus.Completed, HookStatus.Failed), exits.map { it.status })
+        assertEquals(ToolResultBlock("a", "found"), exits.first().result)
+        assertNull(exits.last().result)
+        assertEquals(
+            ToolEnd(ToolStatus.Skipped, "b", "save", "hook_failed"),
+            events.map { it.payload }.filterIsInstance<ToolEnd>().last(),
+        )
+        assertTrue(events.none { it.payload == ToolStart("b", "save") })
+        assertFalse(events.toString().contains("private hook error"))
     }
 
     @Test
-    fun brokenPolicySkipsTheToolButFailsTheTurn() = runBlocking<Unit> {
-        val assistant = agent {
-            model = Script(listOf(calls(ToolCallBlock("a", "save"))))
-            tools { tool("save", "save") { error("must not run") } }
-            hooks { onTool { before { error("private permission error") } } }
-        }
-        val events = assistant.stream("go").toList()
-        assertEquals("hook_failed", assertIs<ExecutionResult.Failed>(events.result()).reason)
-        assertEquals(ToolEnd(ToolStatus.Skipped, "a", "save", "hook_failed"),
-            events.map { it.payload }.filterIsInstance<ToolEnd>().single())
-        assertTrue(events.none { it.payload is ToolStart || it.payload is InteractionRequested })
-        assertFalse(events.toString().contains("private permission error"))
-    }
-
-    @Test
-    fun aDisconnectedCollectorStopsApprovalBeforeAnyWrite() = runBlocking<Unit> {
+    fun aDisconnectedCollectorStopsBeforeAnyWrite() = runBlocking<Unit> {
         val failure = IllegalStateException("disconnected")
-        for (target in listOf(ToolInputDelta::class, InteractionRequested::class, InteractionResolved::class)) {
-            var approvals = 0
+        for (target in listOf(ToolInputDelta::class, ToolInputEnd::class, ModelEnd::class, ToolStart::class)) {
             var writes = 0
             val assistant = agent {
                 model = Script(listOf(calls(ToolCallBlock("a", "save"))))
                 tools { tool("save", "save") { writes++; "saved" } }
-                permissions {
-                    requireApproval("save")
-                    handler = { approvals++; true }
-                }
             }
             val received = mutableListOf<EventPayload>()
             assertSame(failure, assertFailsWith<IllegalStateException> {
@@ -328,13 +275,12 @@ class ToolLoopTest {
                 }
             })
             assertEquals(target, received.last()::class)
-            assertEquals(if (target == InteractionResolved::class) 1 else 0, approvals)
             assertEquals(0, writes)
         }
     }
 
     @Test
-    fun cancellationDuringApprovalUnwindsEveryStageAndFreesSession() = runBlocking<Unit> {
+    fun cancellationInToolBeforeUnwindsEveryStageAndFreesSession() = runBlocking<Unit> {
         val llm = Script(listOf(calls(ToolCallBlock("a", "save")), answer()))
         val waiting = CompletableDeferred<Unit>()
         val exits = mutableListOf<String>()
@@ -343,14 +289,19 @@ class ToolLoopTest {
             id = key.agentId
             sessionScope { owner }
             tools { tool("save", "save") { error("never reached") } }
-            permissions {
-                requireApproval("save")
-                handler = { waiting.complete(Unit); awaitCancellation() }
-            }
             hooks {
                 onExecution { after { exits += "execution ${it.status}" } }
                 onTurn { after { exits += "turn ${it.status}" } }
-                onTool { after { exits += "tool ${it.status}" } }
+                onTool {
+                    before {
+                        waiting.complete(Unit)
+                        awaitCancellation()
+                    }
+                    after {
+                        assertNull(it.result)
+                        exits += "tool ${it.status}"
+                    }
+                }
             }
         }
         val events = mutableListOf<EventPayload>()
@@ -359,8 +310,8 @@ class ToolLoopTest {
             waiting.await()
             first.cancelAndJoin()
         }
-        assertIs<InteractionRequested>(events.last())
-        assertTrue(events.none { it is InteractionResolved || it is ToolStart || it is ToolEnd })
+        assertIs<ModelEnd>(events.last())
+        assertTrue(events.none { it is ToolStart || it is ToolEnd })
         assertEquals(listOf("tool Cancelled", "turn Cancelled", "execution Cancelled"), exits)
         assertIs<ExecutionResult.Completed>(assistant.run("other", key.sessionId))
         assertEquals(listOf(UserMessage("other")), llm.requests.last().messages)

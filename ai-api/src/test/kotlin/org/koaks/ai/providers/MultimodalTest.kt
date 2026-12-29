@@ -27,8 +27,8 @@ class MultimodalTest {
     private val video = VideoBlock(MediaSource.FileId("file-video"))
 
     private fun body(protocol: Protocol, vararg blocks: InputBlock): JsonObject {
-        val request = ModelRequest(listOf(UserMessage(*blocks)))
-        return Json.parseToJsonElement(protocol.encode("demo", request, 50)).jsonObject
+        val request = ModelRequest(listOf(UserMessage(*blocks)), maxOutputTokens = 50)
+        return Json.parseToJsonElement(protocol.encode("demo", request)).jsonObject
     }
 
     private fun JsonObject.content(name: String = "messages"): JsonArray =
@@ -135,7 +135,7 @@ class MultimodalTest {
                     model = server.model(name)
                     id = key.agentId
                     sessionScope { key.owner }
-                    hooks { onExecution { before { snapshots.add(it.context.execution.inputMessage) } } }
+                    hooks { onExecution { before { snapshots.add(it.context.execution.input) } } }
                     tools { tool<Save>("save", "Save") { draft -> draft.title } }
                 }
                 val events = assistant.stream(input, key.sessionId).toList()

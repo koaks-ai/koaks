@@ -5,9 +5,13 @@ import kotlinx.serialization.json.jsonObject
 import org.koaks.ai.FinishReason
 import org.koaks.ai.ImageBlock
 import org.koaks.ai.MediaSource
+import org.koaks.ai.Modality
+import org.koaks.ai.ModelCapabilities
 import org.koaks.ai.ModelEvent
 import org.koaks.ai.ModelFinish
+import org.koaks.ai.ModelLimits
 import org.koaks.ai.ModelRef
+import org.koaks.ai.ReasoningEffort
 import org.koaks.ai.ToolCallBlock
 import org.koaks.ai.ToolResultBlock
 import org.koaks.ai.Usage
@@ -15,7 +19,18 @@ import org.koaks.ai.eventModel
 
 // Offline fixture for providers that omit reasoning summaries or generated images.
 // Only the model stream is scripted. The agent runs the same hooks, session and local tool.
-internal fun scriptedInventory() = eventModel(ModelRef("local", "scripted-inventory", "demo")) { request ->
+internal fun scriptedInventory() = eventModel(
+    ref = ModelRef("local", "scripted-inventory", "demo"),
+    configure = {
+        limits = ModelLimits(contextWindow = 8_192, maxOutputTokens = 1_024)
+        capabilities = ModelCapabilities(
+            input = setOf(Modality.Text),
+            output = setOf(Modality.Text, Modality.Image),
+            reasoningEfforts = setOf(ReasoningEffort.Low, ReasoningEffort.High),
+        )
+        reasoningEffort = ReasoningEffort.Low
+    },
+) { request ->
     val result = request.messages.last() as? ToolResultBlock
     if (result == null) {
         val summary = "按商品编号查询可售库存。"

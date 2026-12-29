@@ -8,7 +8,7 @@ internal class ChatCompletions(private val videoUrl: Boolean = false) : Protocol
     override val path = "chat/completions"
     private val history = ContinuationKey<Unit>()
 
-    override fun encode(model: String, request: ModelRequest, limit: Int?): String {
+    override fun encode(model: String, request: ModelRequest): String {
         val messages = buildList {
             request.instructions?.let { add(ChatMessage.Plain(Role.System, it)) }
             for (entry in request.messages) {
@@ -23,7 +23,7 @@ internal class ChatCompletions(private val videoUrl: Boolean = false) : Protocol
         }
         val tools = request.tools.map { ChatTool(ChatTool.Function(it.name, it.description, it.schema())) }
         val body = ChatRequest(
-            model, messages, tools.ifEmpty { null }, limit,
+            model, messages, tools.ifEmpty { null }, request.maxOutputTokens,
             reasoningEffort = request.reasoningEffort?.name?.lowercase(),
         )
         return requestJson.encodeToString(body)

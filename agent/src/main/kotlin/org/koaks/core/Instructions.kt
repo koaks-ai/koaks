@@ -1,9 +1,9 @@
 package org.koaks.core
 
+import org.koaks.common.annotation.KoaksDSL
 import org.koaks.framework.AgentContext
 import org.koaks.framework.ExecutionContext
 import org.koaks.framework.Hooks
-import org.koaks.framework.KoaksDSL
 import org.koaks.framework.Plugin
 
 /** Input available to a dynamic instruction at the start of the first turn. */

@@ -2,9 +2,10 @@ package org.koaks.framework
 
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.ModelResponse
-import org.koaks.ai.ReasoningEffort
+import org.koaks.ai.ToolCallBlock
 import org.koaks.ai.ToolResultBlock
 import org.koaks.ai.UserMessage
+import org.koaks.common.annotation.KoaksDSL
 
 /**
  * Reusable hook registration for plugins that need an input of type [I].
@@ -16,7 +17,7 @@ fun interface Plugin<I : Any> {
 }
 
 /** Outcome of the current hook stage. A successful model call can still lead to a failed turn. */
-enum class HookStatus { Completed, Incomplete, Failed, Skipped, Denied, Cancelled }
+enum class HookStatus { Completed, Incomplete, Failed, Skipped, Cancelled }
 
 /** Controls available to a callback before its stage starts. */
 open class ExecutionBefore<C : Any> internal constructor(
@@ -44,34 +45,29 @@ class TurnBefore<C : Any> internal constructor(
     /** Makes the tool available for this turn with the external value selected for this hook. */
     fun bindTool(tool: ToolDefinition<C, *>) = draft.bind(tool.bind(context.external))
 
-    /** Discard complete prior exchanges from the request without splitting a tool call and result. */
+    /**
+     * Skip [count] messages from the original history for this request. The last call wins.
+     * Start at a user message to keep exchanges intact. Zero restores the full history.
+     */
     fun dropHistory(count: Int, reason: String? = null) {
         require(count in 0..draft.historySize && context.execution.messages[count] is UserMessage)
         draft.dropHistory(count, reason)
     }
 }
 
-/** Inspect the candidate [request] here before the loop records it in [ExecutionContext.request]. */
+/** Replace [request] for this call only. The next hook receives the value left on normal return. */
 class ModelBefore<C : Any> internal constructor(
     context: AgentContext<C>,
     events: ExecutionEvents,
-    private val draft: TurnState,
-) : ExecutionBefore<C>(context, events) {
-    val request: ModelRequest get() = draft.candidate
+    var request: ModelRequest,
+) : ExecutionBefore<C>(context, events)
 
-    /** Override the effort for this call only. Null falls back to the configured model. */
-    var reasoningEffort: ReasoningEffort?
-        get() = request.reasoningEffort
-        set(value) {
-            draft.candidate = request.copy(reasoningEffort = value)
-        }
-
-    /** Multiple policies can only tighten the candidate's output cap. */
-    fun limitOutputTokens(max: Int) {
-        require(max > 0)
-        draft.candidate = request.copy(maxOutputTokens = minOf(max, request.maxOutputTokens ?: max))
-    }
-}
+/** A validated local call. [call] exposes the original model arguments. */
+class ToolBefore<C : Any> internal constructor(
+    val context: AgentContext<C>,
+    val events: ExecutionEvents,
+    val call: ToolCallBlock,
+)
 
 /** The final result is available unless cancellation or a collector failure interrupted delivery. */
 class ExecutionAfter<C : Any>(
@@ -90,11 +86,21 @@ class TurnAfter<C : Any>(
 )
 
 /** [response] is present only when the model stream produced a valid final response. */
-class ModelAfter<C : Any>(val context: AgentContext<C>, val status: HookStatus, val response: ModelResponse?) {
-    val usage get() = response?.usage
-}
+class ModelAfter<C : Any>(
+    val context: AgentContext<C>,
+    val status: HookStatus,
+    val response: ModelResponse?,
+)
 
-/** Synchronous callbacks for the lifetime of a shared agent instance. */
+/** Trusted hooks can inspect the paired result. Raw tool output stays out of public events. */
+class ToolAfter<C : Any>(
+    val context: AgentContext<C>,
+    val status: HookStatus,
+    val call: ToolCallBlock,
+    val result: ToolResultBlock?,
+)
+
+/** One lifecycle block. Its cleanup becomes active when all its creation callbacks succeed. */
 @KoaksDSL
 class AgentHooks internal constructor() {
     internal val starts = mutableListOf<(AgentInfo) -> Unit>()
@@ -103,7 +109,7 @@ class AgentHooks internal constructor() {
     /** Runs once at construction, after the loop has captured its hook registrations. */
     fun created(block: (AgentInfo) -> Unit) { starts += block }
 
-    /** Runs on the first close, in reverse registration order. */
+    /** Runs in reverse order on close or if a later block fails to initialize. */
     fun closed(block: (AgentInfo) -> Unit) { ends += block }
 }
 
@@ -134,11 +140,13 @@ class CallHooks<B, A> internal constructor() {
 /** Registration is shared. The selected plugin input and callback state belong to one execution. */
 @KoaksDSL
 class Hooks<C : Any> {
-    internal val lifecycle = AgentHooks()
+    internal val lifecycle = mutableListOf<AgentHooks>()
     internal val registrations = mutableListOf<(C, ExecutionState) -> Unit>()
 
     /** Observes creation and closure of the agent, independently of its executions. */
-    fun onAgent(block: AgentHooks.() -> Unit) = lifecycle.block()
+    fun onAgent(block: AgentHooks.() -> Unit) {
+        lifecycle += AgentHooks().apply(block)
+    }
 
     /** Wraps an invocation of the loop, starting before it reads history. */
     fun onExecution(block: CallHooks<ExecutionBefore<C>, ExecutionAfter<C>>.() -> Unit) =
@@ -165,18 +173,18 @@ class Hooks<C : Any> {
     fun onModel(block: CallHooks<ModelBefore<C>, ModelAfter<C>>.() -> Unit) =
         register(
             block, ExecutionHooks::model,
-            before = { ModelBefore(it, events, currentTurn) },
+            before = { ModelBefore(it, events, currentTurn.candidate) },
+            accept = { currentTurn.candidate = it.request },
             after = { context, status -> ModelAfter(context, status, currentTurn.response) },
         )
 
-    /** Wraps authorization and dispatch of one validated, locally executed tool call. */
+    /** Wraps execution of one validated local tool call. */
     fun onTool(block: CallHooks<ToolBefore<C>, ToolAfter<C>>.() -> Unit) =
         register(
             block, ExecutionHooks::tool,
-            before = { ToolBefore(it, events, checkNotNull(currentTurn.tool)) },
+            before = { ToolBefore(it, events, checkNotNull(currentTurn.currentToolCall)) },
             after = { context, status ->
-                val attempt = checkNotNull(currentTurn.tool)
-                ToolAfter(context, status, attempt.call, attempt.result)
+                ToolAfter(context, status, checkNotNull(currentTurn.currentToolCall), currentTurn.currentToolResult)
             },
         )
 
@@ -184,8 +192,7 @@ class Hooks<C : Any> {
     fun <I : Any> plugin(plugin: Plugin<I>, select: (C) -> I) {
         val hooks = Hooks<I>()
         plugin.install(hooks)
-        lifecycle.starts += hooks.lifecycle.starts
-        lifecycle.ends += hooks.lifecycle.ends
+        lifecycle += hooks.lifecycle
         val pluginRegistrations = hooks.registrations.toList()
         registrations += { external, state ->
             val input = select(external)
@@ -195,9 +202,10 @@ class Hooks<C : Any> {
 
     private fun <B, A> register(
         block: CallHooks<B, A>.() -> Unit,
-        stage: (ExecutionHooks) -> HookStage,
+        stage: (ExecutionHooks) -> HookChain,
         before: ExecutionState.(AgentContext<C>) -> B,
         after: ExecutionState.(AgentContext<C>, HookStatus) -> A,
+        accept: ExecutionState.(B) -> Unit = {},
     ) {
         val callbacks = CallHooks<B, A>().apply(block)
         val enter = callbacks.enter
@@ -205,7 +213,13 @@ class Hooks<C : Any> {
         registrations += { external, state ->
             // Read the snapshot at callback time so after hooks see updates made by the stage.
             stage(state.hooks).add(
-                { enter?.invoke(state.before(AgentContext(state.context, external))) },
+                {
+                    if (enter != null) {
+                        val call = state.before(AgentContext(state.context, external))
+                        enter(call)
+                        state.accept(call)
+                    }
+                },
                 { status -> exit?.invoke(state.after(AgentContext(state.context, external), status)) },
             )
         }

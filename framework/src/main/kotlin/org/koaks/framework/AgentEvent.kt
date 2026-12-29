@@ -68,7 +68,9 @@ data class ReasoningEnd(val blockId: String, val text: String) : EventPayload
 data class ToolInputStart(val callId: String, val name: String) : EventPayload
 
 /** Raw, possibly incomplete JSON. Redact before logging or forwarding outside the application. */
-data class ToolInputDelta(override val callId: String, val delta: String) : EventPayload, RedactedToolInput()
+data class ToolInputDelta(val callId: String, val delta: String) : EventPayload {
+    override fun toString(): String = "ToolInputDelta(callId=$callId, delta=<redacted>)"
+}
 
 /** Closes the argument stream. Validation and authorization may still fail. */
 data class ToolInputEnd(val callId: String) : EventPayload
@@ -78,13 +80,6 @@ data class ToolProgress(val callId: String, val summary: String) : EventPayload
 
 /** Skipped calls have no [ToolStart]. Only public reason codes belong here. */
 data class ToolEnd(val status: ToolStatus, val callId: String, val name: String, val reason: String? = null) : EventPayload
-
-/** Answered includes a negative answer. The tool events report the authorization outcome. */
-enum class InteractionStatus { Answered, TimedOut, Failed }
-
-/** Approval notifications carry neither the response nor the authority to resume execution. */
-data class InteractionRequested(val interactionId: String, val callId: String, val name: String) : EventPayload
-data class InteractionResolved(val interactionId: String, val callId: String, val status: InteractionStatus) : EventPayload
 
 /** Application-defined public data. Use a namespaced name such as "retrieval.completed". */
 data class Custom(val name: String, val data: JsonElement = JsonNull) : EventPayload

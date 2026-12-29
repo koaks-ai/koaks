@@ -22,11 +22,12 @@ internal fun ModelEvent.Content.toAgentPayload(): EventPayload? = when (this) {
     is ModelEvent.ToolResult -> null
 }
 
-internal fun ModelResponse.endEvent(): ModelEnd {
-    val status = when (finish) {
+/** The loop, model hooks and public events share the same interpretation of the finish reason. */
+internal val ModelResponse.status: ModelStatus
+    get() = when (finish) {
         FinishReason.Stop, FinishReason.ToolCalls -> ModelStatus.Completed
         FinishReason.Length, FinishReason.Filtered, FinishReason.Unknown -> ModelStatus.Incomplete
         FinishReason.Error -> ModelStatus.Failed
     }
-    return ModelEnd(status, finish, usage)
-}
+
+internal fun ModelResponse.endEvent() = ModelEnd(status, finish, usage)

@@ -17,3 +17,10 @@ tasks.register<JavaExec>("runAgentEvents") {
     classpath = sourceSets.main.get().runtimeClasspath
     mainClass.set("examples.AgentEventsKt")
 }
+
+tasks.register<JavaExec>("runRequestHooks") {
+    group = "application"
+    description = "Trace two request overrides and the final token budget with a local model."
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("examples.RequestHooksKt")
+}

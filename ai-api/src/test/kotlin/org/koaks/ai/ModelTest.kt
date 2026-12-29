@@ -18,7 +18,7 @@ class ModelTest {
     )
 
     private fun model(vararg events: ModelEvent) = object : Model {
-        override val ref = ModelRef("test", "scripted", "local")
+        override val info = ModelInfo(ModelRef("test", "scripted", "local"))
         override fun stream(request: ModelRequest) = flowOf(*events)
     }
 
@@ -37,7 +37,7 @@ class ModelTest {
     fun generateWaitsForTheStreamToCompleteEvenAfterEnd() = runBlocking<Unit> {
         val failure = IllegalStateException("stream failed after end")
         val model = object : Model {
-            override val ref = ModelRef("test", "scripted", "local")
+            override val info = ModelInfo(ModelRef("test", "scripted", "local"))
             override fun stream(request: ModelRequest) = flow {
                 emit(end)
                 throw failure

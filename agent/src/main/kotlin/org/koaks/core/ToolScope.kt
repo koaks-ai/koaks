@@ -5,7 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.serializer
 import org.koaks.ai.ToolSchema
-import org.koaks.framework.KoaksDSL
+import org.koaks.common.annotation.KoaksDSL
 import org.koaks.framework.Plugin
 import org.koaks.framework.ToolDefinition
 import org.koaks.framework.ToolContext

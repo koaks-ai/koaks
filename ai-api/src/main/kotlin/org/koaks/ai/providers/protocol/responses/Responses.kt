@@ -13,7 +13,7 @@ internal class Responses(private val imageGeneration: ImageGeneration? = null) :
         val audioTypes = setOf("audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg", "audio/pcm")
     }
 
-    override fun encode(model: String, request: ModelRequest, limit: Int?): String {
+    override fun encode(model: String, request: ModelRequest): String {
         val input = buildList {
             for (entry in request.messages) when (entry) {
                 is UserMessage -> {
@@ -34,7 +34,7 @@ internal class Responses(private val imageGeneration: ImageGeneration? = null) :
         }
         val choice = if (imageGeneration?.force == true) ResponsesRequest.ImageChoice() else null
         val body = ResponsesRequest(
-            model, request.instructions, input, tools.ifEmpty { null }, limit, choice,
+            model, request.instructions, input, tools.ifEmpty { null }, request.maxOutputTokens, choice,
             reasoning = request.reasoningEffort?.let { ResponsesRequest.Reasoning(it.name.lowercase()) },
         )
         return requestJson.encodeToString(body)

@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class AgentEventEmitterTest {
@@ -29,5 +30,7 @@ class AgentEventEmitterTest {
         val delta = ToolInputDelta("id", "private fragment")
         assertEquals("private fragment", delta.delta)
         assertEquals("ToolInputDelta(callId=id, delta=<redacted>)", delta.toString())
+        val event = AgentEvent(ExecutionRef("agent", "run"), 1, 1, delta.copy(delta = "another fragment"))
+        assertFalse("another fragment" in event.toString())
     }
 }

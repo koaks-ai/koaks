@@ -20,7 +20,7 @@ class MultiTurnTest {
     private val final = ModelResponse(AssistantMessage("done"), FinishReason.Stop, Usage(3, 4))
 
     private class ModelScript(private vararg val script: List<ModelEvent>) : Model {
-        override val ref = ModelRef("test", "model", "script")
+        override val info = ModelInfo(ModelRef("test", "model", "script"))
         val requests = mutableListOf<ModelRequest>()
 
         override fun stream(request: ModelRequest): Flow<ModelEvent> = flow {
@@ -46,7 +46,7 @@ class MultiTurnTest {
         val outputs = mutableListOf<TurnOutput>()
         var loads = 0
         var writes = 0
-        var approvals = 0
+        var toolEntries = 0
         val hooks = Hooks<Unit>().apply {
             onTurn {
                 before { turn ->
@@ -56,7 +56,7 @@ class MultiTurnTest {
                     })
                 }
             }
-            onTool { before { it.requireApproval() } }
+            onTool { before { toolEntries++ } }
         }
     }
 
@@ -64,7 +64,7 @@ class MultiTurnTest {
         model: Model,
         commit: suspend (Int, TurnOutput) -> CommitStatus = { _, _ -> CommitStatus.NotRequired },
     ): ExecutionResult {
-        val loop = AgentLoop(agent, model, hooks) { approvals++; true }
+        val loop = AgentLoop(agent, model, hooks)
         return loop.execute(
             ref, "input", Unit,
             history = { loads++; emptyList() },
@@ -90,6 +90,58 @@ class MultiTurnTest {
     }
 
     @Test
+    fun advertisingAToolInTheRequestDoesNotBindAnExecutor() = runBlocking<Unit> {
+        val host = Host()
+        val advertised = ToolSchema("unbound", "extra")
+        host.hooks.onModel {
+            before { it.request = it.request.copy(tools = it.request.tools + advertised) }
+        }
+        val unbound = call.copy(name = advertised.name)
+        val model = ModelScript(
+            listOf(ModelEvent.End(toolResponse.copy(message = AssistantMessage(listOf(unbound))))),
+            listOf(ModelEvent.End(final)),
+        )
+
+        assertIs<ExecutionResult.Completed>(host.execute(model))
+        assertEquals(advertised, model.requests.first().tools.last())
+        assertEquals(
+            ToolResultBlock(unbound.callId, "unknown_tool", isError = true),
+            host.outputs.first().toolResults.single(),
+        )
+        assertEquals(0, host.toolEntries)
+        assertEquals(0, host.writes)
+    }
+
+    @Test
+    fun onlyTheFinalReplacementIsCheckedAgainstDeclaredCapabilities() = runBlocking<Unit> {
+        val model = eventModel(ModelRef("test", "model", "script"), {
+            capabilities = ModelCapabilities(setOf(Modality.Text), setOf(Modality.Text), setOf(ReasoningEffort.Low))
+            reasoningEffort = ReasoningEffort.Low
+        }) { request ->
+            assertEquals(ReasoningEffort.Low, request.reasoningEffort)
+            ModelFinish(FinishReason.Stop)
+        }
+        val host = Host()
+        val snapshots = mutableListOf<ExecutionContext>()
+        host.hooks.onModel {
+            before { it.request = it.request.copy(reasoningEffort = ReasoningEffort.High) }
+            after { snapshots += it.context.execution }
+        }
+        assertEquals("unsupported_input", assertIs<ExecutionResult.Failed>(host.execute(model)).reason)
+        assertNull(snapshots.single().request)
+        assertTrue(host.events.isEmpty() && host.outputs.isEmpty())
+
+        host.hooks.onModel {
+            before {
+                assertEquals(ReasoningEffort.High, it.request.reasoningEffort)
+                it.request = it.request.copy(reasoningEffort = null)
+            }
+        }
+        assertIs<ExecutionResult.Completed>(host.execute(model))
+        assertEquals(ReasoningEffort.Low, snapshots.last().request?.reasoningEffort)
+    }
+
+    @Test
     fun noSideEffectsUntilTheWholeStreamAndEveryIdAreValid() = runBlocking<Unit> {
         val duplicate = toolResponse.copy(message = AssistantMessage(listOf(call, call)))
         val blank = toolResponse.copy(message = AssistantMessage(listOf(call, call.copy(callId = " "))))
@@ -111,10 +163,10 @@ class MultiTurnTest {
         )) {
             val host = Host()
             assertIs<ExecutionResult.Failed>(host.execute(ModelScript(partial + tail)))
-            assertEquals(0, host.approvals)
+            assertEquals(0, host.toolEntries)
             assertEquals(0, host.writes)
             assertTrue(host.outputs.isEmpty())
-            assertTrue(host.events.none { it is ToolStart || it is ToolEnd || it is InteractionRequested })
+            assertTrue(host.events.none { it is ToolStart || it is ToolEnd })
             assertEquals("sensitive", host.events.filterIsInstance<ToolInputDelta>().single().delta)
             assertFalse(host.events.toString().contains("sensitive"))
             assertEquals(1, host.events.count { it is TurnEnd })
@@ -148,10 +200,9 @@ class MultiTurnTest {
             ToolInputStart("b", "write"), ToolInputDelta("b", "{}"), ToolInputEnd("b"),
             ToolInputDelta("a", "1}"), ToolInputEnd("a"),
             ModelEnd(ModelStatus.Completed, FinishReason.ToolCalls, Usage(1, 2)),
-        ), host.events.takeWhile { it !is InteractionRequested })
+        ), host.events.takeWhile { it !is ToolStart })
         assertEquals(listOf("a", "b"), host.events.filterIsInstance<ToolStart>().map { it.callId })
         assertEquals(listOf("a", "b"), host.outputs.first().toolResults.map { it.callId })
-        assertEquals(2, host.events.filterIsInstance<InteractionRequested>().map { it.interactionId }.distinct().size)
     }
 
     @Test
@@ -162,12 +213,12 @@ class MultiTurnTest {
         assertEquals(listOf(
             TurnStart, ModelStart("test", "model"), ToolInputStart("id", "write"), ToolInputEnd("id"),
             ModelEnd(ModelStatus.Completed, FinishReason.ToolCalls, Usage(1, 2)),
-        ), host.events.takeWhile { it !is InteractionRequested })
+        ), host.events.takeWhile { it !is ToolStart })
         assertEquals(1, host.writes)
     }
 
     @Test
-    fun invalidInputInTheFoldedMessageSkipsApprovalAndExecution() = runBlocking<Unit> {
+    fun invalidInputInTheFoldedMessageSkipsToolHooksAndExecution() = runBlocking<Unit> {
         val model = toolsThenAnswer(
             ModelEvent.ToolCallStart(call.callId, call.name),
             ModelEvent.ToolCallDelta(call.callId, "{", call.executor),
@@ -175,7 +226,7 @@ class MultiTurnTest {
         )
         val host = Host()
         assertIs<ExecutionResult.Completed>(host.execute(model))
-        assertEquals(0, host.approvals)
+        assertEquals(0, host.toolEntries)
         assertEquals(0, host.writes)
         assertEquals(1, host.events.count { it is ToolInputEnd })
         assertEquals(
@@ -184,6 +235,31 @@ class MultiTurnTest {
         )
         assertEquals(ToolResultBlock(call.callId, "invalid_input", isError = true),
             host.outputs.first().toolResults.single())
+    }
+
+    @Test
+    fun modelAfterAndModelEndAgreeForEveryFinishReason() = runBlocking<Unit> {
+        val cases = listOf(
+            Triple(FinishReason.Stop, HookStatus.Completed, ModelStatus.Completed),
+            Triple(FinishReason.ToolCalls, HookStatus.Completed, ModelStatus.Completed),
+            Triple(FinishReason.Length, HookStatus.Incomplete, ModelStatus.Incomplete),
+            Triple(FinishReason.Filtered, HookStatus.Incomplete, ModelStatus.Incomplete),
+            Triple(FinishReason.Unknown, HookStatus.Incomplete, ModelStatus.Incomplete),
+            Triple(FinishReason.Error, HookStatus.Failed, ModelStatus.Failed),
+        )
+        for ((finish, hookStatus, modelStatus) in cases) {
+            val host = Host()
+            val observed = mutableListOf<ModelAfter<Unit>>()
+            host.hooks.onModel { after { observed += it } }
+            val response = if (finish == FinishReason.ToolCalls) toolResponse else final.copy(finish = finish)
+            val model = ModelScript(listOf(ModelEvent.End(response)), listOf(ModelEvent.End(final)))
+
+            host.execute(model)
+
+            assertSame(response, observed.first().response)
+            assertEquals(hookStatus, observed.first().status, finish.name)
+            assertEquals(ModelEnd(modelStatus, finish, response.usage), host.events.filterIsInstance<ModelEnd>().first())
+        }
     }
 
     @Test
@@ -198,7 +274,7 @@ class MultiTurnTest {
         assertEquals(1, result.completedTurns)
         assertEquals(Usage(2, 4), result.usage)
         assertEquals(1, host.writes)
-        assertEquals(1, host.approvals)
+        assertEquals(1, host.toolEntries)
         assertEquals(1, host.outputs.size)
         assertEquals(1, host.loads)
         assertEquals(2, host.events.count { it is ToolInputEnd })
@@ -223,7 +299,7 @@ class MultiTurnTest {
         val host = Host()
         val result = host.execute(model)
         assertEquals("done", assertIs<ExecutionResult.Completed>(result).text)
-        assertEquals(0, host.approvals)
+        assertEquals(0, host.toolEntries)
         assertEquals(0, host.writes)
         val message = assertIs<AssistantMessage>(host.outputs.single().messages.single())
         assertEquals(listOf(remote, reply, TextBlock("done")), message.blocks)

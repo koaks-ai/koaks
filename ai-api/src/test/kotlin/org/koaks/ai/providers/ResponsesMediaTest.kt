@@ -30,7 +30,7 @@ class ResponsesMediaTest {
         TestServer { exchange, _ -> exchange.reply(generated) }.use { server ->
             OpenAI("test", server.url, server.client).use { provider ->
                 val config = ImageGeneration(model = "art", partialImages = 1, force = true)
-                val model = provider.responses("demo", config)
+                val model = provider.responses("demo") { imageGeneration = config }
                 val events = model.stream(ModelRequest(listOf(UserMessage("draw")))).toList()
                 val request = server.requests.single()
                 assertEquals(
@@ -59,7 +59,7 @@ class ResponsesMediaTest {
             val assistant = agent {
                 id = "artist"
                 sessionScope { SessionOwner("org", "user") }
-                model = provider.responses("demo", ImageGeneration(partialImages = 1))
+                model = provider.responses("demo") { imageGeneration = ImageGeneration(partialImages = 1) }
             }
             val events = assistant.stream("paint", "s").toList()
             assertEquals(1, events.count { it.payload is ImagePreview })
@@ -83,7 +83,7 @@ class ResponsesMediaTest {
         for (scenario in listOf(partial, generated.dropLast(1), generated.map { it.replace(png, "broken!") })) {
             TestServer { exchange, _ -> exchange.reply(scenario) }.use { server ->
                 val assistant = agent {
-                    model = OpenAI("test", server.url, server.client).responses("demo", ImageGeneration())
+                    model = OpenAI("test", server.url, server.client).responses("demo") { imageGeneration = ImageGeneration() }
                 }
                 val events = assistant.stream("draw").toList()
                 assertTrue(events.none { it.payload is ImageEnd })
@@ -112,7 +112,7 @@ class ResponsesMediaTest {
             assertEquals(1, server.requests.size)
             assertTrue(events.none {
                 it.payload is ToolInputStart || it.payload is ToolInputDelta || it.payload is ToolInputEnd ||
-                    it.payload is ToolStart || it.payload is ToolEnd || it.payload is InteractionRequested
+                    it.payload is ToolStart || it.payload is ToolEnd
             })
             assertFalse("private-frame" in events.toString())
             assertFalse("file-1" in events.toString())

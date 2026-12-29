@@ -4,7 +4,7 @@
 
 Koaks 2.0 is a Kotlin/JVM framework for server-side agents. An agent definition is reusable. Each request gets its own execution context and event stream.
 
-The loop supports multiple model turns, typed local tools, approvals, context and budget policies, and in-memory sessions. `ai-api` includes adapters for OpenAI Chat Completions, OpenAI Responses and Anthropic Messages. Subagents and persistent storage are planned.
+The loop supports multiple model turns, typed local tools, context and budget policies, and in-memory sessions. `ai-api` includes adapters for OpenAI Chat Completions, OpenAI Responses and Anthropic Messages. Subagents and persistent storage are planned.
 
 ## Build
 
@@ -16,10 +16,11 @@ Use JDK 21 and the Gradle wrapper. The default tests use scripted models and loc
 
 | Module | Responsibility | Direct project dependencies |
 | --- | --- | --- |
-| [agent](agent) | `agent { }`, `run`, `stream` | framework, runtime |
-| [runtime](runtime) | Execution IDs, ordered events, session ownership, storage | framework |
-| [framework](framework) | Loop, execution context, plugin hooks, events and results | ai-api |
-| [ai-api](ai-api) | Model interface, messages, streaming events, OpenAI and Anthropic adapters | None |
+| [agent](agent) | `agent { }`, `run`, `stream` | common, framework, runtime |
+| [runtime](runtime) | Execution IDs, ordered events, session ownership, storage | common, framework |
+| [framework](framework) | Loop, execution context, plugin hooks, events and results | common, ai-api |
+| [ai-api](ai-api) | Model interface, messages, streaming events, OpenAI and Anthropic adapters | common |
+| [common](common) | `IdGenerator`, `@KoaksDSL` and `@ExperimentalKoaksApi` | None |
 
 The `:agent` module publishes as `org.koaks:koaks`.
 
@@ -54,22 +55,49 @@ suspend fun answer(modelId: String, prompt: String): String {
 }
 ```
 
-You can also use `openai.chatCompletions(modelId)` or `org.koaks.ai.providers.Anthropic(key).messages(modelId)`. Both providers accept a `baseUrl` including the API version, such as `https://example.com/v1`. For a keyless local server use `OpenAI(null, baseUrl)`. Messages defaults to 4096 output tokens. When both the request and provider specify a limit, the lower one wins.
+You can also use `openai.chatCompletions(modelId)` or `org.koaks.ai.providers.Anthropic(key).messages(modelId)`. Both clients accept a `baseUrl` including the API version, such as `https://example.com/v1`. For a keyless local server use `OpenAI(null, baseUrl)`. Set the public provider identity with `providerId`, for example `OpenAI(key, baseUrl, providerId = "team-gateway")`.
 
 [`Model.generate`](ai-api/src/main/kotlin/org/koaks/ai/Model.kt) is a default interface method. It collects `stream()` once and returns the response from the final `ModelEvent.End`. Use `llm.generate(request) { event -> … }` to observe content as it arrives. To observe every event including the terminal event, collect `llm.stream(request)` directly. Calling both sends two requests.
 
 Servers can share a provider instance and close it at shutdown. The application owns any JDK `HttpClient` it supplies.
 
+### Configure a single model
+
+The host application manages providers, credentials, model lists and user selections. Each model factory accepts an optional configuration block. Inside `agent { }`, set `model = client.responses(modelId)` or reuse a configured model. Declare the output limit once in `ModelLimits`. The limits and capabilities below are illustrative.
+
+```kotlin
+import org.koaks.ai.*
+import org.koaks.ai.providers.OpenAI
+
+fun configure(client: OpenAI, modelId: String): Model = client.responses(modelId) {
+    limits = ModelLimits(contextWindow = 128_000, maxInputTokens = 120_000, maxOutputTokens = 16_384)
+    capabilities = ModelCapabilities(
+        input = setOf(Modality.Text, Modality.Image),
+        output = setOf(Modality.Text),
+        reasoningEfforts = setOf(ReasoningEffort.Medium, ReasoningEffort.High),
+    )
+    reasoningEffort = ReasoningEffort.Medium
+}
+```
+
+Read identity, limits and capabilities from [`model.info`](ai-api/src/main/kotlin/org/koaks/ai/ModelInfo.kt). A null limit is unknown. An empty set leaves that category unspecified. Koaks checks declared inputs and reasoning levels before generation. Output modalities help callers select a model. Image generation still requires explicit configuration.
+
+This model allows up to 16384 output tokens. The final `ModelRequest.maxOutputTokens` and the remaining execution budget also constrain the output for each call. Use `model.prepare(request)` to inspect the options resolved by the model without sending a request.
+
+When no limit is available, Chat Completions and Responses omit the output limit field. Anthropic [Messages](https://platform.claude.com/docs/en/api/messages/create) requires `max_tokens`. Supply it through model limits, the request or a budget policy. Koaks raises `UnsupportedModelInputException` before sending a Messages request without a limit.
+
+Agent hooks can read `call.context.execution.model.limits.contextWindow`. In `onModel.before`, `call.request` holds the current candidate. The built-in budget policy estimates input after all custom hooks have finished rewriting it. Once the checks pass, `onModel.after` can read the snapshot sent to the model from `call.context.execution.request`.
+
 ### Reasoning effort
 
-All three model factories accept `reasoningEffort`. This example sets a medium default and uses high effort for one request.
+Set the default in the model configuration block and override it with `ModelRequest`. This example sets a medium default and uses high effort for one request.
 
 ```kotlin
 import org.koaks.ai.*
 import org.koaks.ai.providers.OpenAI
 
 suspend fun analyze(client: OpenAI, modelId: String, question: String): ModelResponse {
-    val model = client.responses(modelId, reasoningEffort = ReasoningEffort.Medium)
+    val model = client.responses(modelId) { reasoningEffort = ReasoningEffort.Medium }
     val request = ModelRequest(
         messages = listOf(UserMessage(question)),
         reasoningEffort = ReasoningEffort.High,
@@ -86,7 +114,26 @@ suspend fun analyze(client: OpenAI, modelId: String, question: String): ModelRes
 
 A null request value inherits the model setting. If both are null, Koaks omits the field. `None` explicitly sends `none`. Available levels depend on the model. Koaks never silently lowers the level. Higher effort leaves `maxOutputTokens` unchanged and does not guarantee a visible reasoning summary.
 
-Set `reasoningEffort = ReasoningEffort.Medium` inside `agent { }` for an Agent default. Use `hooks { onModel { before { it.reasoningEffort = ReasoningEffort.High } } }` to adjust the current request. Each turn starts with the Agent default.
+Inside `agent { }`, use `copy` to replace the request for one model call. The [inventory example](examples/src/main/kotlin/examples/AgentEvents.kt) increases reasoning effort only when choosing a tool on the first turn.
+
+```kotlin
+hooks {
+    onModel {
+        before { call ->
+            val execution = call.context.execution
+            if (execution.turn == 1 && ReasoningEffort.High in execution.model.capabilities.reasoningEfforts) {
+                call.request = call.request.copy(reasoningEffort = ReasoningEffort.High)
+            }
+        }
+    }
+}
+```
+
+Each `before` passes its request directly to the next hook on normal return. Hooks can replace messages, instructions and generation parameters. A `null` effort restores the model default during final preparation. Plugin authors keep tool declarations consistent with this turn's bindings. Each turn starts with a fresh request, and temporary changes stay out of session history.
+
+The last assignment to a parameter wins among ordinary hooks. The [request hooks example](examples/src/main/kotlin/examples/RequestHooks.kt) sets the output limit to 512, then 2048. The remaining budget of 1024 and the model limit of 16384 leave 1024 tokens for output. Run `./gradlew -q :examples:runRequestHooks` offline to see the limit at each step.
+
+Add `--args=--truncated` to simulate a response hitting the output limit. Both `onModel.after` and `ModelEnd` report `Incomplete` for truncation and `Failed` for a model error. The example also shows `onAgent` initialization and cleanup. Successfully initialized blocks close in reverse order when the agent closes or a later block fails to initialize.
 
 ## Try a local model
 
@@ -123,29 +170,35 @@ Use `run` for the final result or collect `stream` for the events and final `Exe
 
 When you reuse a session, model requests include its full committed history by default. Omit `sessionId` to skip session storage.
 
+In `onTurn.before`, `turn.dropHistory(count)` skips messages from the start of the original history loaded for this execution. The retained portion must start with a user message. The last call wins, and `0` restores the full history.
+
+Read the original user message from `execution.input`. Use `execution.input.text` to concatenate its text blocks in order. A message containing only attachments returns an empty string.
+
 ## Observe an agent execution
 
 The [event printer](examples/src/main/kotlin/examples/AgentEventPrinter.kt) separates turns and shows the sequence, elapsed time, turn, event name and details. `—` marks execution-level events and `T1` and `T2` identify turns. Each text or tool argument fragment gets its own row. Model and execution summaries include token usage.
 
-A live model produces only the events relevant to that run. To see all 27 agent event types in one run, use the offline [inventory example](examples/src/main/kotlin/examples/AgentEvents.kt). It uses a scripted model, sample image file IDs and a simulated approval that always accepts. Koaks runs the tool, trims history and commits the session. No API key is required.
+A live model produces only the events relevant to that run. To see all 25 agent event types in one run, use the offline [inventory example](examples/src/main/kotlin/examples/AgentEvents.kt). It uses a scripted model and sample image file IDs. Koaks runs the tool, trims history and commits the session. No API key is required.
 
 ```sh
 ./gradlew -q :examples:runAgentEvents --args=--scripted
 ```
 
-Omit `--scripted` to use the live QuickStart model to check the stock of sample item K-21 without the simulated approval. Model calls may incur charges.
+Omit `--scripted` to use the live QuickStart model to check the stock of sample item K-21. Model calls may incur charges.
 
 ```sh
 ./gradlew -q :examples:runAgentEvents
 ```
 
-Add `--show-model` to compare both streams in the same collection. Lines marked `↳` show model events, and numbered lines show agent events.
+Add `--show-model` to compare both streams in the same collection. Lines marked `↳` show model events, and numbered lines show agent events. Add `--show-hooks` to see hook callbacks marked with `•`.
 
 ```sh
-./gradlew -q :examples:runAgentEvents --args="--scripted --show-model"
+./gradlew -q :examples:runAgentEvents --args="--scripted --show-model --show-hooks"
 ```
 
-Collect once and match [public events](framework/src/main/kotlin/org/koaks/framework/AgentEvent.kt) on `event.payload` to follow model calls, context changes, local tools and approvals. The agent maps `ModelEvent.TextDelta` to `TextDelta` and a local `ModelEvent.ToolCallStart` to `ToolInputStart`.
+In both `onTool.before` and `onTool.after`, use `hook.call.name` and `hook.call.callId` to identify the tool call. In `onModel.after`, `hook.response?.usage` gives token counts for that model call when available. Read `hook.context.execution.usage` for the running total.
+
+Collect once and match [public events](framework/src/main/kotlin/org/koaks/framework/AgentEvent.kt) on `event.payload` to follow model calls, context changes and local tools. The agent maps `ModelEvent.TextDelta` to `TextDelta` and a local `ModelEvent.ToolCallStart` to `ToolInputStart`.
 
 ```kotlin
 import org.koaks.core.Agent
@@ -160,8 +213,7 @@ suspend fun observe(assistant: Agent<Unit>, prompt: String): ExecutionResult {
             is TextDelta -> print(part.text)
             is ModelEnd -> println("Model ${part.status}")
             is ToolInputStart -> println("Preparing ${part.name}")
-            is InteractionRequested -> println("Awaiting approval for ${part.name}")
-            is InteractionResolved -> println("Interaction ${part.status}")
+            is ToolStart -> println("Running ${part.name}")
             is ToolEnd -> println("${part.name} ${part.status}")
             is ExecutionEnd -> result = part.result
             else -> Unit
@@ -171,9 +223,7 @@ suspend fun observe(assistant: Agent<Unit>, prompt: String): ExecutionResult {
 }
 ```
 
-**`ToolInputDelta.delta` exposes raw local tool arguments by default.** Fragments can arrive before validation or approval, even if the model later truncates its output. Group them by `executionId`, `turn` and `callId`. Redact them before logging or forwarding to clients. `ToolInputEnd` closes the argument stream. Watch for `ToolStart` to detect execution. Skipped calls go straight to `ToolEnd(Skipped)`. Hosted tool arguments and tool return values stay out of local tool events.
-
-`permissions.handler` still decides approvals. `InteractionResolved(Answered)` covers both acceptance and refusal. A timeout produces `TimedOut` and a handler exception produces `Failed`. Pair notifications by `interactionId`. A missing handler or a direct policy denial skips the tool without an interaction.
+**`ToolInputDelta.delta` exposes raw local tool arguments by default.** Fragments can arrive before argument validation, even if the model later truncates its output. Group them by `executionId`, `turn` and `callId`. Redact them before logging or forwarding to clients. `ToolInputEnd` closes the argument stream. Watch for `ToolStart` to detect execution. Skipped calls go straight to `ToolEnd(Skipped)`. Hosted tool arguments and tool return values stay out of local tool events.
 
 Use `events.progress("Indexing", 1, 3)` on a `before` callback argument or tool context to report overall progress, and `events.emitCustom("index.ready", JsonPrimitive(42))` to send custom JSON. Inside a tool, `progress("Reading")` reports progress for that call alone. `ContextInjected` and `ContextTrimmed` report metadata about the effective request. See the [event contract](docs/koaks-2.0-design.md#公开事件契约).
 
@@ -206,7 +256,7 @@ suspend fun compare(assistant: Agent<Unit>, png: ByteArray, pdf: ByteArray): Exe
 | `AudioBlock` | Inline WAV or MP3 | Inline [audio](https://developers.openai.com/api/docs/guides/audio-understanding) or file ID | Unsupported |
 | `VideoBlock` | Opt-in [video_url](https://docs.vllm.ai/en/stable/features/multimodal_inputs/) on compatible endpoints | Uploaded video file ID and server-side [video_read](https://developers.openai.com/api/docs/guides/tools-video-understanding) | Unsupported |
 
-Use `AudioBlock(MediaSource.Inline("audio/wav", wavBytes))` or `VideoBlock(MediaSource.FileId(videoId))`. Only set `chatCompletions(modelId, videoUrl = true)` on gateways that support the video extension. This accepts video URLs and inline video. Supply a filename with its extension for inline documents other than PDFs.
+Use `AudioBlock(MediaSource.Inline("audio/wav", wavBytes))` or `VideoBlock(MediaSource.FileId(videoId))`. Only set `chatCompletions(modelId) { videoUrl = true }` on gateways that support the video extension. This accepts video URLs and inline video. Supply a filename with its extension for inline documents other than PDFs.
 
 Support depends on the model and provider. If the protocol cannot represent an input, the model throws `UnsupportedModelInputException` and the Agent returns a failure with reason `unsupported_input`. A rejection by the remote model becomes `model_failed`.
 
@@ -220,7 +270,7 @@ import org.koaks.ai.providers.ImageGeneration
 import org.koaks.ai.providers.OpenAI
 
 suspend fun draw(client: OpenAI, modelId: String): List<ByteArray> {
-    val model = client.responses(modelId, imageGeneration = ImageGeneration(force = true))
+    val model = client.responses(modelId) { imageGeneration = ImageGeneration(force = true) }
     val request = ModelRequest(listOf(UserMessage("Draw a small wooden cabin in the snow.")))
     val response = model.generate(request)
     check(response.finish == FinishReason.Stop)
@@ -230,25 +280,23 @@ suspend fun draw(client: OpenAI, modelId: String): List<ByteArray> {
 
 Use `ImageGeneration(partialImages = 2)` to request two previews. When streaming, replace each `ImagePreview` with the final `ImageEnd` for that block ID. `ExecutionResult.Completed.images` contains generated images from the current execution only, excluding previews, inputs and previous executions.
 
-## Tool calls and approvals
+## Tool calls
 
-A model can request several tools in one turn. Koaks validates the entire batch of call IDs, executes authorized local calls in order, and commits the assistant message and paired results together. The next turn sees those results. A final answer ends the execution.
+A model can request several tools in one turn. Koaks validates the entire batch of call IDs. It looks up each local tool and decodes its arguments before running the tool hooks and executor. Calls run in order, and Koaks commits the assistant message and paired results together. The next turn sees those results. A final answer ends the execution.
 
-For typed tools, apply `kotlin("plugin.serialization")` in the module that declares the input class. Supply a model, an approval handler, and an application function that performs the write.
+For typed tools, apply `kotlin("plugin.serialization")` in the module that declares the input class. Supply a model and the function that performs the write. Bind only tools the application intends to let the model run. A valid call can execute as soon as its `onTool.before` callbacks return.
 
 ```kotlin
 import kotlinx.serialization.Serializable
 import org.koaks.core.Agent
 import org.koaks.core.agent
 import org.koaks.ai.Model
-import org.koaks.framework.ApprovalRequest
 
 @Serializable
 data class SaveDraft(val draftId: String, val title: String)
 
 fun editor(
     llm: Model,
-    confirm: suspend (ApprovalRequest<Unit>) -> Boolean,
     save: suspend (SaveDraft) -> String,
 ): Agent<Unit> = agent {
     model = llm
@@ -256,16 +304,12 @@ fun editor(
     tools {
         tool<SaveDraft>("save_draft", "Save a draft title") { draft -> save(draft) }
     }
-    permissions {
-        requireApproval("save_draft")
-        handler = confirm
-    }
     limits { maxTurns = 4 }
 }
 ```
 
 For a custom argument decoder, declare an `org.koaks.framework.ToolDefinition`. Register it with `tools { tool(definition) }` for every turn, or call `turn.bindTool(definition)` in `onTurn.before` for selected turns.
 
-A required approval without a handler is denied. Use `fail(message)` inside a tool for a known error that the model can handle. An unexpected exception stops execution because a write may have succeeded. Check `ExecutionResult.Failed.executedCallIds` and `unknownCallId` before retrying.
+Unknown tools and invalid arguments produce a paired error and `ToolEnd(Skipped)` without running tool hooks. Use `fail(message)` inside a tool for a known error that the model can handle. An unexpected exception stops execution because a write may have succeeded. Check `ExecutionResult.Failed.executedCallIds` and `unknownCallId` before retrying.
 
 Set an explicit turn bound with `limits { maxTurns = 20 }`. `maxTotalTokens` limits the remaining output budget using reported usage and an optional `estimateInputTokens` function. With `strict = true`, missing estimates or usage stop the next call. See [ToolLoopTest](agent/src/test/kotlin/org/koaks/ToolLoopTest.kt) and [PoliciesTest](agent/src/test/kotlin/org/koaks/PoliciesTest.kt).

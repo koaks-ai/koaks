@@ -9,7 +9,9 @@ internal object Messages : Protocol {
     override val path = "messages"
     private val history = ContinuationKey<List<BlockPayload>>()
 
-    override fun encode(model: String, request: ModelRequest, limit: Int?): String {
+    override fun encode(model: String, request: ModelRequest): String {
+        val maxTokens = request.maxOutputTokens
+            ?: unsupported("Messages requires max_tokens. Set ModelLimits.maxOutputTokens or ModelRequest.maxOutputTokens.")
         val outputConfig = when (val effort = request.reasoningEffort) {
             null -> null
             ReasoningEffort.None, ReasoningEffort.Minimal ->
@@ -41,7 +43,6 @@ internal object Messages : Protocol {
             flushResults()
         }
         val tools = request.tools.map { MessagesRequest.Tool(it.name, it.description, it.schema()) }
-        val maxTokens = requireNotNull(limit) { "Messages requires an output limit" }
         val body = MessagesRequest(
             model, messages, request.instructions, maxTokens, tools.ifEmpty { null },
             outputConfig = outputConfig,

@@ -68,14 +68,12 @@ private fun AgentEvent.details(): String = when (val p = payload) {
     is ToolStart -> "callId=${p.callId}  name=${p.name}"
     is ToolProgress -> "callId=${p.callId}  summary=${JsonPrimitive(p.summary)}"
     is ToolEnd -> "callId=${p.callId}  name=${p.name}  status=${p.status}" + reason(p.reason)
-    is InteractionRequested -> "callId=${p.callId}  name=${p.name}\ninteractionId=${p.interactionId}"
-    is InteractionResolved -> "callId=${p.callId}  status=${p.status}\ninteractionId=${p.interactionId}"
     is Custom -> "name=${p.name}  data=${p.data}"
 }
 
 private fun reason(value: String?) = value?.let { "  reason=$it" } ?: ""
 
-private fun Usage?.describe(): String {
+internal fun Usage?.describe(): String {
     val usage = this ?: return "tokens unavailable"
     return buildString {
         append("tokens  in=${usage.inputTokens}  out=${usage.outputTokens}")

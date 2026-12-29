@@ -3,6 +3,7 @@ plugins {
 }
 
 dependencies {
+    api(project(":common"))
     api(libs.coroutines.core)
     implementation(libs.serialization.json)
 

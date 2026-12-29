@@ -28,16 +28,33 @@ class PoliciesTest {
 
     @Test
     fun perTurnEffortResetsAndKeepsTheOutputCap() = runBlocking<Unit> {
-        val llm = Script(listOf(calls(call), answer(), answer()))
+        val requests = mutableListOf<ModelRequest>()
+        val llm = eventModel(ModelRef("test", "script", "local"), {
+            reasoningEffort = ReasoningEffort.Medium
+            limits = ModelLimits(maxOutputTokens = 128)
+        }) { request ->
+            requests += request
+            if (requests.size == 1) {
+                emit(ModelEvent.ToolCallEnd(call))
+                ModelFinish(FinishReason.ToolCalls)
+            } else {
+                emit(ModelEvent.TextStart("t"))
+                endText("t", "done")
+                ModelFinish(FinishReason.Stop)
+            }
+        }
         val assistant = agent {
             model = llm
-            reasoningEffort = ReasoningEffort.Medium
             tools { tool("lookup", "read") { "found" } }
             hooks {
                 onModel {
-                    before {
-                        it.limitOutputTokens(64)
-                        if (it.context.execution.turn == 2) it.reasoningEffort = ReasoningEffort.XHigh
+                    before { call ->
+                        assertEquals(128, call.request.maxOutputTokens)
+                        assertEquals(ReasoningEffort.Medium, call.request.reasoningEffort)
+                        call.request = call.request.copy(maxOutputTokens = 64)
+                        if (call.context.execution.turn == 2) {
+                            call.request = call.request.copy(reasoningEffort = ReasoningEffort.XHigh)
+                        }
                     }
                 }
             }
@@ -46,9 +63,51 @@ class PoliciesTest {
         assertIs<ExecutionResult.Completed>(assistant.run("second"))
         assertEquals(
             listOf(ReasoningEffort.Medium, ReasoningEffort.XHigh, ReasoningEffort.Medium),
-            llm.requests.map { it.reasoningEffort },
+            requests.map { it.reasoningEffort },
         )
-        assertTrue(llm.requests.all { it.maxOutputTokens == 64 })
+        assertTrue(requests.all { it.maxOutputTokens == 64 })
+    }
+
+    @Test
+    fun concurrentEffortOverridesAndResetToDefaultStayLocalToEachRequest() = runBlocking<Unit> {
+        val firstReady = CompletableDeferred<Unit>()
+        val secondDone = CompletableDeferred<Unit>()
+        val llm = eventModel(ModelRef("test", "shared", "local"), {
+            reasoningEffort = ReasoningEffort.Medium
+            limits = ModelLimits(maxOutputTokens = 200)
+        }) { request ->
+            emit(ModelEvent.TextStart("t"))
+            endText("t", "${request.reasoningEffort}/${request.maxOutputTokens}")
+            ModelFinish(FinishReason.Stop)
+        }
+        val assistant = agent<String> {
+            model = llm
+            hooks {
+                onModel {
+                    before { call ->
+                        call.request = call.request.copy(reasoningEffort = ReasoningEffort.High)
+                        if (call.context.external == "first") {
+                            call.request = call.request.copy(maxOutputTokens = 50)
+                            firstReady.complete(Unit)
+                            secondDone.await()
+                        } else {
+                            call.request = call.request.copy(maxOutputTokens = 100, reasoningEffort = null)
+                            assertNull(call.request.reasoningEffort)
+                        }
+                    }
+                }
+            }
+        }
+        assistant.use {
+            withTimeout(3_000) {
+                val first = async { assistant.run("hello", "first") }
+                firstReady.await()
+                val second = assistant.run("hello", "second")
+                secondDone.complete(Unit)
+                assertEquals("Medium/100", assertIs<ExecutionResult.Completed>(second).text)
+                assertEquals("High/50", assertIs<ExecutionResult.Completed>(first.await()).text)
+            }
+        }
     }
 
     @Test
@@ -118,12 +177,8 @@ class PoliciesTest {
             }
             tools { tool("lookup", "read") { "found" } }
             hooks {
-                onModel {
-                    before {
-                        it.limitOutputTokens(7)
-                        it.limitOutputTokens(90)
-                    }
-                }
+                onModel { before { it.request = it.request.copy(maxOutputTokens = 7) } }
+                onModel { before { it.request = it.request.copy(maxOutputTokens = 90) } }
             }
         }
         val result = assertIs<ExecutionResult.Stopped>(assistant.run("hello"))
@@ -131,7 +186,8 @@ class PoliciesTest {
         assertEquals(Usage(4, 6), result.usage)
         assertTrue(result.usageComplete)
         assertEquals(2, result.completedTurns)
-        assertEquals(listOf<Int?>(7, 4), llm.requests.map { it.maxOutputTokens })
+        // The second hook replaces 7 with 90. Only the remaining budget narrows it.
+        assertEquals(listOf<Int?>(9, 4), llm.requests.map { it.maxOutputTokens })
         assertEquals(listOf(1, 3, 5), seen.map { it.messages.size })
         assertTrue(seen.all { it.tools.single().name == "lookup" })
     }
@@ -246,21 +302,26 @@ class PoliciesTest {
                         it.addContext(listOf("private A", "", "private B"), "search", estimatedTokens = 8)
                         if (it.context.execution.messages.size >= 5) {
                             it.dropHistory(4, "window")
-                            it.dropHistory(2, "weaker")
                         }
                     }
                 }
-                onModel { before { if (it.context.execution.input == "skip") it.stop("budget") } }
+                onTurn {
+                    before {
+                        if (it.context.execution.messages.size >= 5) it.dropHistory(2, "keep_last_exchange")
+                    }
+                }
+                onModel { before { if (it.context.execution.input.text == "skip") it.stop("budget") } }
             }
         }
         assistant.run("first", "chat")
         assistant.run("second", "chat")
         val events = assistant.stream("third", "chat").toList()
         assertEquals(listOf(
-            TurnStart, ContextInjected("search", 2, 8), ContextTrimmed(4, 1, "window"),
+            TurnStart, ContextInjected("search", 2, 8), ContextTrimmed(2, 3, "keep_last_exchange"),
             ModelStart("test", "script"),
         ), events.drop(1).take(4).map { it.payload })
-        assertEquals(listOf(UserMessage("third")), llm.requests.last().messages)
+        assertEquals(UserMessage("second"), llm.requests.last().messages.first())
+        assertEquals(UserMessage("third"), llm.requests.last().messages.last())
         assertEquals("private A\nprivate B", llm.requests.last().instructions)
         assertFalse(events.toString().contains("private"))
 
@@ -268,6 +329,36 @@ class PoliciesTest {
         assertEquals(listOf(ExecutionStart, ExecutionEnd(stopped.result())), stopped.map { it.payload })
         assertEquals("budget", assertIs<ExecutionResult.Stopped>(stopped.result()).reason)
         assertEquals(3, llm.requests.size)
+    }
+
+    @Test
+    fun zeroRestoresHistoryAndInvalidExchangeBoundariesAreRejected() = runBlocking<Unit> {
+        val llm = Script(listOf(answer(), answer()))
+        val assistant = agent {
+            id = "context"
+            sessionScope { owner }
+            model = llm
+            hooks {
+                onTurn {
+                    before { turn ->
+                        if (turn.context.execution.messages.size == 3) {
+                            assertFailsWith<IllegalArgumentException> { turn.dropHistory(-1) }
+                            assertFailsWith<IllegalArgumentException> { turn.dropHistory(1) }
+                            assertFailsWith<IllegalArgumentException> { turn.dropHistory(3) }
+                            turn.dropHistory(2, "window")
+                            turn.dropHistory(0)
+                        }
+                    }
+                }
+            }
+        }
+        assistant.use {
+            it.run("first", "chat")
+            val events = it.stream("second", "chat").toList()
+            assertIs<ExecutionResult.Completed>(events.result())
+            assertEquals(3, llm.requests.last().messages.size)
+            assertTrue(events.none { event -> event.payload is ContextTrimmed })
+        }
     }
 
     @Test

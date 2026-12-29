@@ -50,14 +50,27 @@ class ModelEventSink internal constructor(
  */
 fun eventModel(
     ref: ModelRef,
+    configure: ModelConfig.() -> Unit = {},
     produce: suspend ModelEventSink.(ModelRequest) -> ModelFinish,
-): Model = object : Model {
-    override val ref = ref
+): Model = EventModel(ref, ModelConfig().apply(configure), produce)
+
+internal class EventModel(
+    ref: ModelRef,
+    config: ModelConfig,
+    private val produce: suspend ModelEventSink.(ModelRequest) -> ModelFinish,
+) : Model {
+    override val info = config.snapshot(ref)
+    private val defaultEffort = config.reasoningEffort
+
+    override fun prepare(request: ModelRequest): ModelRequest =
+        request.resolve(info.limits, defaultEffort)
 
     override fun stream(request: ModelRequest) = flow {
+        val effective = prepare(request)
+        info.capabilities.checkInput(effective)
         val fold = ResponseFold()
         val sink = ModelEventSink(fold) { emit(it) }
-        val finish = sink.produce(request)
+        val finish = sink.produce(effective)
         emit(ModelEvent.End(fold.complete(finish)))
     }
 }

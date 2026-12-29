@@ -8,9 +8,8 @@ import org.koaks.ai.ModelResponse
 import org.koaks.ai.ToolCallBlock
 import org.koaks.ai.ToolExecutor
 import org.koaks.ai.ToolResultBlock
-import java.util.UUID
 
-/** A public failure code. Never forward raw adapter, tool or approval exceptions to a collector. */
+/** A public failure code. Never forward raw adapter or tool exceptions to a collector. */
 internal class ExecutionFailure(val reason: String) : RuntimeException(null, null, false, false)
 
 /** Validate the entire batch before the first tool can have side effects. */
@@ -35,21 +34,16 @@ internal fun ModelResponse.localCalls(): List<ToolCallBlock> {
 }
 
 /** Dispatches one local call at a time using only the tools frozen for the current turn. */
-internal class ToolDispatcher<C : Any>(
-    private val state: ExecutionState,
-    private val external: C,
-    private val approve: (suspend (ApprovalRequest<C>) -> Boolean?)?,
-) {
+internal class ToolDispatcher(private val state: ExecutionState) {
     suspend fun dispatch(call: ToolCallBlock): ToolResultBlock {
         currentCoroutineContext().ensureActive()
         try {
             return dispatchLocal(call)
         } catch (error: Exception) {
             if (error is CancellationException || error is DeliveryFailure) throw error
-            // A decoder, policy or approval handler can fail before the executor is entered.
+            // A decoder or hook can fail before the executor is entered.
             if (call.callId !in state.currentTurn.executed) {
-                val reason = (error as? ExecutionFailure)?.reason ?: "hook_failed"
-                state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, reason))
+                state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, "hook_failed"))
             }
             throw error
         }
@@ -67,45 +61,22 @@ internal class ToolDispatcher<C : Any>(
             return invalid(call, "invalid_input")
         }
 
-        val attempt = ToolAttempt(call)
-        turn.tool = attempt
+        turn.currentToolCall = call
         return try {
-            state.hooks.tool.around {
-                if (attempt.requiresApproval) {
-                    confirm(attempt)
-                }
-                execute(call, prepared).also { attempt.result = it }
+            state.hooks.tool.around(
+                statusOf = { if (it.isError) HookStatus.Failed else HookStatus.Completed },
+            ) {
+                execute(call, prepared).also { turn.currentToolResult = it }
             }
-        } catch (denied: ToolDenied) {
-            state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, denied.reason))
-            checkNotNull(attempt.result)
         } finally {
-            turn.tool = null
+            turn.currentToolCall = null
+            turn.currentToolResult = null
         }
     }
 
     private suspend fun invalid(call: ToolCallBlock, reason: String): ToolResultBlock {
         state.emitter.send(ToolEnd(ToolStatus.Skipped, call.callId, call.name, reason))
         return ToolResultBlock(call.callId, reason, isError = true)
-    }
-
-    private suspend fun confirm(attempt: ToolAttempt) {
-        val call = attempt.call
-        val handler = approve ?: attempt.deny("approval_unavailable")
-        val id = UUID.randomUUID().toString()
-        state.emitter.send(InteractionRequested(id, call.callId, call.name))
-        val accepted = try {
-            handler(ApprovalRequest(AgentContext(state.context, external), call))
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (_: Exception) {
-            state.emitter.send(InteractionResolved(id, call.callId, InteractionStatus.Failed))
-            throw ExecutionFailure("approval_failed")
-        }
-        val status = if (accepted == null) InteractionStatus.TimedOut else InteractionStatus.Answered
-        state.emitter.send(InteractionResolved(id, call.callId, status))
-        if (accepted == null) attempt.deny("approval_timeout")
-        if (!accepted) attempt.deny("approval_denied")
     }
 
     private suspend fun execute(call: ToolCallBlock, prepared: PreparedTool): ToolResultBlock {

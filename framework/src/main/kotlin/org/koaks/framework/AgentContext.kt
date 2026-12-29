@@ -1,7 +1,7 @@
 package org.koaks.framework
 
 import org.koaks.ai.Message
-import org.koaks.ai.ModelRef
+import org.koaks.ai.ModelInfo
 import org.koaks.ai.ModelRequest
 import org.koaks.ai.Usage
 import org.koaks.ai.UserMessage
@@ -30,11 +30,12 @@ data class AgentContext<out C : Any>(val execution: ExecutionContext, val extern
  * Read-only view at the time a hook runs. Later stages receive new snapshots.
  *
  * @property ref Identifies the execution and optional session across all stages.
- * @property input Text from the current input, excluding all attachments.
- * @property inputMessage The complete current input, including its ordered attachments.
+ * @property input The original user message. Read [UserMessage.text] for its text alone.
  * @property messages Initially contains only the input. History is prepended after execution checks,
  *   and the assistant's answer appears only after the turn commits.
- * @property request The request sent to the model. Null before model checks pass and outside the turn.
+ * @property model Read-only model identity, token limits and capabilities, available before history is loaded.
+ * @property request The effective request, including reasoning effort and policy limits. Null before
+ * model checks pass and outside the turn.
  * @property turn One-based candidate turn number, or null outside the turn.
  * @property completedTurns Number of turns successfully committed in this execution.
  * @property usage Known cumulative token totals, or null if no call has reported usage.
@@ -43,13 +44,12 @@ data class AgentContext<out C : Any>(val execution: ExecutionContext, val extern
 data class ExecutionContext(
     val ref: ExecutionRef,
     val agent: AgentInfo,
-    val input: String,
+    val input: UserMessage,
     val messages: List<Message>,
-    val model: ModelRef,
+    val model: ModelInfo,
     val request: ModelRequest? = null,
     val turn: Int? = null,
     val completedTurns: Int = 0,
     val usage: Usage? = null,
     val usageComplete: Boolean = true,
-    val inputMessage: UserMessage = UserMessage(input),
 )

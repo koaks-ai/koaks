@@ -3,6 +3,7 @@ plugins {
 }
 
 dependencies {
+    api(project(":common"))
     api(project(":framework"))
     api(project(":runtime"))
     api(libs.serialization.json)

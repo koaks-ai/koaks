@@ -39,7 +39,7 @@ class ProtocolContractTest {
             for ((effort, wire) in levels) {
                 val configured = request.copy(reasoningEffort = effort)
                 if (name == "messages" && wire in setOf("none", "minimal")) {
-                    assertFailsWith<UnsupportedModelInputException> { protocol.encode("demo", configured, 60) }
+                    assertFailsWith<UnsupportedModelInputException> { protocol.encode("demo", configured) }
                     continue
                 }
                 val field = when (name) {
@@ -47,7 +47,7 @@ class ProtocolContractTest {
                     "responses" -> "reasoning" to JsonObject(mapOf("effort" to JsonPrimitive(wire)))
                     else -> "output_config" to JsonObject(mapOf("effort" to JsonPrimitive(wire)))
                 }
-                val actual = Json.parseToJsonElement(protocol.encode("demo", configured, 60))
+                val actual = Json.parseToJsonElement(protocol.encode("demo", configured))
                 assertEquals(JsonObject(original + field), actual, "$name $effort")
             }
         }
@@ -64,7 +64,7 @@ class ProtocolContractTest {
     @Test
     fun threeProtocolsHaveTheSameVisibleContract() = runBlocking<Unit> {
         for ((name, protocol) in protocols) {
-            val encoded = protocol.encode("demo", request, request.maxOutputTokens)
+            val encoded = protocol.encode("demo", request)
             assertEquals(Json.parseToJsonElement(fixture("$name/request.json")), Json.parseToJsonElement(encoded))
             for (scenario in listOf("save", "answer", "length", "invalid")) {
                 var collections = 0
@@ -119,7 +119,7 @@ class ProtocolContractTest {
             val first = scripted(protocol, frames(name, "save")).generate(request)
             val history = request.messages + first.message + ToolResultBlock("c1", "saved")
             val next = request.copy(messages = history)
-            val body = Json.parseToJsonElement(protocol.encode("demo", next, 60)).jsonObject
+            val body = Json.parseToJsonElement(protocol.encode("demo", next)).jsonObject
             val result = body.getValue(if (name == "responses") "input" else "messages").jsonArray.last().jsonObject
             val id = when (name) {
                 "chat" -> result.getValue("tool_call_id")
@@ -129,7 +129,7 @@ class ProtocolContractTest {
             assertEquals(JsonPrimitive("c1"), id)
             assertEquals(name != "chat", "private-marker" in body.toString())
             if (name != "chat") {
-                assertFailsWith<ModelProtocolException> { ChatCompletions().encode("demo", next, 60) }
+                assertFailsWith<ModelProtocolException> { ChatCompletions().encode("demo", next) }
             }
         }
     }
@@ -164,7 +164,7 @@ class ProtocolContractTest {
         assertEquals(ToolExecutor.Provider, assertIs<ToolCallBlock>(response.message.blocks[1]).executor)
         assertEquals(ToolResultBlock("s", "Docs"), response.message.blocks.last())
         assertFalse("private-marker" in seen.toString())
-        val replay = Messages.encode("demo", request.copy(messages = listOf(response.message)), 60)
+        val replay = Messages.encode("demo", request.copy(messages = listOf(response.message)))
         assertTrue("private-marker" in replay)
         assertNull(response.usage)
     }
@@ -186,7 +186,7 @@ class ProtocolContractTest {
         assertEquals("first second", message.text)
         assertEquals(message.text, events.filterIsInstance<ModelEvent.TextEnd>().single().text)
         assertFalse("private-marker" in events.toString())
-        val replay = Messages.encode("demo", request.copy(messages = listOf(message)), 60)
+        val replay = Messages.encode("demo", request.copy(messages = listOf(message)))
         val assistant = Json.parseToJsonElement(replay).jsonObject.getValue("messages").jsonArray.single()
         val blocks = assistant.jsonObject.getValue("content").jsonArray
         assertEquals(JsonPrimitive(message.text), blocks.first().jsonObject["text"])
@@ -264,7 +264,7 @@ class ProtocolContractTest {
             val events = scripted(protocol, data).stream(request).toList()
             assertFalse("opaque-123" in events.toString())
             val message = assertIs<ModelEvent.End>(events.last()).response.message
-            val body = protocol.encode("demo", request.copy(messages = listOf(message)), 60)
+            val body = protocol.encode("demo", request.copy(messages = listOf(message)))
             assertTrue("opaque-123" in body)
             assertTrue("private-marker" in body)
             assertTrue("Koaks" in body)

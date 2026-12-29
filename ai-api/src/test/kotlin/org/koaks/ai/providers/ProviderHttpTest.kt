@@ -22,19 +22,25 @@ class ProviderHttpTest {
     )
 
     @Test
-    fun perRequestEffortDoesNotMutateTheSharedModelDefault() = runBlocking<Unit> {
+    fun requestsCanOnlyNarrowTheModelLimitAcrossAllThreeProtocols() = runBlocking<Unit> {
         for (name in protocols.keys) {
             TestServer { exchange, _ -> exchange.reply(frames(name, "answer")) }.use { server ->
                 val openai = OpenAI("test-key", server.url, server.client)
                 val anthropic = Anthropic("test-key", server.url, server.client)
-                val model = when (name) {
-                    "chat" -> openai.chatCompletions("demo", reasoningEffort = ReasoningEffort.High)
-                    "responses" -> openai.responses("demo", reasoningEffort = ReasoningEffort.High)
-                    else -> anthropic.messages("demo", reasoningEffort = ReasoningEffort.High)
+                val settings: ModelConfig.() -> Unit = {
+                    limits = ModelLimits(contextWindow = 128_000, maxOutputTokens = 16_384)
+                    reasoningEffort = ReasoningEffort.High
                 }
-                model.generate(request)
+                val model = when (name) {
+                    "chat" -> openai.chatCompletions("demo", settings)
+                    "responses" -> openai.responses("demo", settings)
+                    else -> anthropic.messages("demo", settings)
+                }
+                val inherit = request.copy(maxOutputTokens = null)
+                model.generate(inherit)
                 model.generate(request.copy(reasoningEffort = ReasoningEffort.Low))
-                model.generate(request)
+                model.generate(request.copy(maxOutputTokens = 20_000))
+                model.generate(inherit)
                 val levels = server.requests.map { body ->
                     when (name) {
                         "chat" -> body["reasoning_effort"]
@@ -42,8 +48,60 @@ class ProviderHttpTest {
                         else -> body.getValue("output_config").jsonObject["effort"]
                     }
                 }
-                assertEquals(listOf("high", "low", "high").map { JsonPrimitive(it) }, levels)
+                assertEquals(listOf("high", "low", "high", "high").map { JsonPrimitive(it) }, levels)
+                val field = when (name) {
+                    "chat" -> "max_completion_tokens"
+                    "responses" -> "max_output_tokens"
+                    else -> "max_tokens"
+                }
+                val expected = listOf(16_384, 60, 16_384, 16_384)
+                assertEquals(expected.map { JsonPrimitive(it) }, server.requests.map { it[field] })
             }
+        }
+    }
+
+    @Test
+    fun aSharedClientKeepsModelsIndependentAndUsesTheHostProviderId() = runBlocking<Unit> {
+        TestServer { exchange, _ -> exchange.reply(frames("responses", "answer")) }.use { server ->
+            val client = OpenAI("private-key", server.url, server.client, providerId = "my-gateway")
+            val first = client.responses("small") { limits = ModelLimits(maxOutputTokens = 20) }
+            val second = client.responses("large")
+            assertEquals(ModelRef("my-gateway", "small", "responses"), first.info.ref)
+            assertEquals(ModelRef("my-gateway", "large", "responses"), second.info.ref)
+            assertNull(second.info.limits.maxOutputTokens)
+            assertFalse("private-key" in first.info.toString())
+            assertFalse(server.url in first.info.toString())
+            val inherit = request.copy(maxOutputTokens = null)
+            first.generate(inherit)
+            second.generate(inherit)
+            assertEquals(JsonPrimitive(20), server.requests.first()["max_output_tokens"])
+            assertFalse("max_output_tokens" in server.requests.last())
+        }
+    }
+
+    @Test
+    fun chatOmitsTheOutputFieldWhenBothLimitsAreUnknown() = runBlocking<Unit> {
+        TestServer { exchange, _ -> exchange.reply(frames("chat", "answer")) }.use { server ->
+            val model = OpenAI(null, server.url, server.client).chatCompletions("demo")
+            model.generate(request.copy(maxOutputTokens = null))
+            assertFalse("max_completion_tokens" in server.requests.single())
+        }
+    }
+
+    @Test
+    fun messagesRequiresAnEffectiveLimitBeforeSending() = runBlocking<Unit> {
+        TestServer { exchange, _ -> exchange.reply(frames("messages", "answer")) }.use { server ->
+            val client = Anthropic("test-key", server.url, server.client, providerId = "claude-proxy")
+            val model = client.messages("demo")
+            val inherit = request.copy(maxOutputTokens = null)
+            assertEquals("claude-proxy", model.info.ref.provider)
+            assertNull(model.info.limits.maxOutputTokens)
+            assertNull(model.prepare(inherit).maxOutputTokens)
+            val error = assertFailsWith<UnsupportedModelInputException> { model.generate(inherit) }
+            assertTrue("max_tokens" in error.message.orEmpty())
+            assertTrue(server.requests.isEmpty())
+            model.generate(request.copy(maxOutputTokens = 8192))
+            assertEquals(JsonPrimitive(8192), server.requests.single()["max_tokens"])
         }
     }
 
@@ -61,7 +119,7 @@ class ProviderHttpTest {
                     assertEquals("test-key", headers["x-api-key"]?.single())
                     assertEquals("2023-06-01", headers["anthropic-version"]?.single())
                 } else assertEquals("Bearer test-key", headers["Authorization"]?.single())
-                assertFalse("test-key" in model.ref.toString())
+                assertFalse("test-key" in model.info.toString())
             }
         }
     }
@@ -134,8 +192,8 @@ class ProviderHttpTest {
         val paused = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         TestServer { exchange, _ -> exchange.reply(frames("chat", "answer")) }.use { server ->
-            OpenAI(null, server.url, maxOutputTokens = 20).use { openai ->
-                val model = openai.chatCompletions("demo")
+            OpenAI(null, server.url).use { openai ->
+                val model = openai.chatCompletions("demo") { limits = ModelLimits(maxOutputTokens = 20) }
                 withTimeout(5_000) {
                     val first = async {
                         model.generate(request) {

@@ -1,11 +1,10 @@
 package org.koaks.core
 
 import org.koaks.ai.Model
-import org.koaks.ai.ReasoningEffort
+import org.koaks.common.annotation.KoaksDSL
 import org.koaks.framework.AgentInfo
 import org.koaks.framework.AgentLoop
 import org.koaks.framework.Hooks
-import org.koaks.framework.KoaksDSL
 import org.koaks.framework.Plugin
 import org.koaks.runtime.AgentRuntime
 import org.koaks.runtime.SessionOwner
@@ -27,7 +26,6 @@ fun <C : Any> agent(runtime: AgentRuntime = AgentRuntime(), block: AgentScope<C>
 class AgentScope<C : Any> internal constructor() {
     private val extensions = mutableListOf<Hooks<C>.() -> Unit>()
     private val tools = ToolScope<C>()
-    private var permissions: PermissionsScope<C>? = null
     private var limits: LimitsScope? = null
     private var segments: InstructionsScope<C>? = null
     private var owner: ((C) -> SessionOwner)? = null
@@ -35,9 +33,6 @@ class AgentScope<C : Any> internal constructor() {
 
     /** Stable component of the session key. Required when [sessionScope] is configured. */
     var id: String = ""
-
-    /** Applied to each model call. An onModel.before hook can override it for a single turn. */
-    var reasoningEffort: ReasoningEffort? = null
 
     /** Shorthand for a single static instruction. */
     var instructions: String = ""
@@ -55,13 +50,7 @@ class AgentScope<C : Any> internal constructor() {
     /** Multiple blocks contribute to the same tool registry. */
     fun tools(block: ToolScope<C>.() -> Unit) = tools.block()
 
-    /** Apply the same authorization and confirmation rules to all local tool sources. */
-    fun permissions(block: PermissionsScope<C>.() -> Unit) {
-        require(permissions == null) { "Duplicate permissions" }
-        permissions = PermissionsScope<C>().apply(block)
-    }
-
-    /** Customize the default 20-turn bound and optional token budget. */
+    /** Configure the turn limit and optional token budget. */
     fun limits(block: LimitsScope.() -> Unit) {
         require(limits == null) { "Duplicate limits" }
         limits = LimitsScope().apply(block)
@@ -85,7 +74,9 @@ class AgentScope<C : Any> internal constructor() {
     }
 
     /** Registers callbacks that can access the caller's full application context. */
-    fun hooks(block: Hooks<C>.() -> Unit) { extensions += block }
+    fun hooks(block: Hooks<C>.() -> Unit) {
+        extensions += block
+    }
 
     /**
      * Installs [plugin] once and evaluates [select] once per execution that enters the loop.
@@ -100,14 +91,13 @@ class AgentScope<C : Any> internal constructor() {
         val info = AgentInfo(id.ifBlank { "anonymous" })
         // Keep built-in policy order independent of the order of the DSL blocks.
         val registry = Hooks<C>()
-        reasoningEffort?.let { effort ->
-            registry.onModel { before { it.reasoningEffort = effort } }
-        }
-        registry.plugin((limits ?: LimitsScope()).plugin()) { Unit }
+        val policy = limits ?: LimitsScope()
+        registry.plugin(policy.turnLimit()) { Unit }
         segments?.install(registry)
         registry.plugin(tools.plugin()) { it }
-        permissions?.let { registry.plugin(it.plugin()) { Unit } }
         extensions.forEach { register -> registry.register() }
-        return DefaultAgent(AgentLoop(info, model, registry, permissions?.confirmation()), runtime, owner)
+        // Estimate the input once, after all plugins have had a chance to replace the request.
+        policy.tokenBudget()?.let { registry.plugin(it) { Unit } }
+        return DefaultAgent(AgentLoop(info, model, registry), runtime, owner)
     }
 }

@@ -8,7 +8,7 @@ import org.koaks.framework.ExecutionEnd
 import kotlin.test.assertIs
 
 internal class Script(private val steps: List<ModelResponse>) : Model {
-    override val ref = ModelRef("test", "script", "local")
+    override val info = ModelInfo(ModelRef("test", "script", "local"))
     val requests = mutableListOf<ModelRequest>()
 
     override fun stream(request: ModelRequest): Flow<ModelEvent> = flow {
